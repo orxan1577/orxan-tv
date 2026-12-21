@@ -8,7 +8,6 @@ app = FastAPI()
 VIDEOS = [
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4",
-    "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
 ]
 
 @app.get("/")
@@ -23,14 +22,15 @@ def generate_tv_stream():
                     [
                         "ffmpeg",
                         "-re",
+                        "-fflags", "+genpts",
                         "-i", video_url,
-                        "-c", "copy",
-                        "-bsf:v", "h264_mp4toannexb",
+                        "-c:v", "copy",
+                        "-c:a", "aac",
+                        "-b:a", "128k",
                         "-f", "mpegts",
                         "pipe:1"
                     ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL
+                    stdout=subprocess.PIPE
                 )
 
                 while True:
