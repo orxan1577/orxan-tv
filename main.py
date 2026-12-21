@@ -1,3 +1,5 @@
+import os
+import shutil
 import subprocess
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
@@ -13,14 +15,22 @@ VIDEOS = [
 def home():
     return {"status": "ORXAN TV isleyir!"}
 
+def get_yt_cmd(url):
+    cmd = ["yt-dlp", "-f", "best[ext=mp4]/best", "-g"]
+    if os.path.exists("YT_COOKIES"):
+        shutil.copy("YT_COOKIES", "/tmp/yt_cookies.txt")
+        cmd.extend(["--cookies", "/tmp/yt_cookies.txt"])
+    cmd.append(url)
+    return cmd
+
 def generate_tv_stream():
     while True:
         for url in VIDEOS:
             try:
                 stream_url = subprocess.check_output(
-                    ["yt-dlp", "-f", "best[ext=mp4]/best", "-g", url],
+                    get_yt_cmd(url),
                     text=True
-                ).strip()
+                ).strip().splitlines()[0]
 
                 process = subprocess.Popen(
                     [
