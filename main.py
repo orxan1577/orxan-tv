@@ -5,7 +5,6 @@ from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
-# Hec vaxt 403 vermeyen aciq yayim linkleri (oz Archive.org ve ya birbasa MP4/M3U8 linklerinizi de bura elave ede bilersiniz)
 VIDEOS = [
     "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
     "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
@@ -28,13 +27,14 @@ def generate_tv_stream():
                         "-re",
                         "-fflags", "+genpts",
                         "-i", video_url,
-                        "-c:v", "copy",
-                        "-c:a", "aac",
-                        "-b:a", "128k",
+                        "-map", "0:v:0",
+                        "-map", "0:a:0",
+                        "-c", "copy",
                         "-f", "mpegts",
                         "pipe:1"
                     ],
-                    stdout=subprocess.PIPE
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL
                 )
 
                 while True:
