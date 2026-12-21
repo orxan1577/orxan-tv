@@ -5,7 +5,6 @@ from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
-# Buraya istenilen sayda birbasa .mp4 ve ya .m3u8 video linkleri elave ede bilersiniz
 VIDEOS = [
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4",
@@ -24,15 +23,9 @@ def generate_tv_stream():
                     [
                         "ffmpeg",
                         "-re",
-                        "-reconnect", "1",
-                        "-reconnect_streamed", "1",
-                        "-reconnect_delay_max", "5",
                         "-i", video_url,
-                        "-c:v", "libx264",
-                        "-preset", "ultrafast",
-                        "-tune", "zerolatency",
-                        "-c:a", "aac",
-                        "-b:a", "128k",
+                        "-c", "copy",
+                        "-bsf:v", "h264_mp4toannexb",
                         "-f", "mpegts",
                         "pipe:1"
                     ],
@@ -41,14 +34,14 @@ def generate_tv_stream():
                 )
 
                 while True:
-                    chunk = process.stdout.read(65536)
+                    chunk = process.stdout.read(32768)
                     if not chunk:
                         break
                     yield chunk
                 process.wait()
             except Exception as e:
                 print("Yayim xetasi:", e)
-                time.sleep(2)
+                time.sleep(1)
                 continue
 
 @app.get("/orxantv")
