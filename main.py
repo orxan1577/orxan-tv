@@ -6,7 +6,6 @@ import base64
 import threading
 import subprocess
 import urllib.request
-import urllib.error
 from datetime import datetime, timezone, timedelta
 from collections import deque
 from fastapi import FastAPI, Body, Request
@@ -21,6 +20,7 @@ PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
 LOGO_IMAGE_FILE = "channel_logo.png"
 EPG_FILE = "epg.json"
+STATE_FILE = "player_state.json"
 COOKIES_FILE = "yt_cookies.txt"
 GALLERY_QUEUE_DIR = "/tmp/gallery_queue"
 
@@ -49,7 +49,6 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ii55o1.mp4",
 ]
 
-# --- GITHUB YADDAS SINXRONIZASIYASI ---
 github_sync_lock = threading.Lock()
 
 def get_github_token() -> str:
@@ -139,7 +138,23 @@ def delete_file_from_github(repo_path: str, commit_msg: str):
     if get_github_token():
         threading.Thread(target=_github_delete_worker, args=(repo_path, commit_msg), daemon=True).start()
 
-# --- QALEREYA NOVBESI ---
+def load_saved_index() -> int:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return int(data.get("index", 0))
+        except Exception:
+            pass
+    return 0
+
+def save_current_index(idx: int):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"index": idx, "updated_at": time.time()}, f)
+    except Exception:
+        pass
+
 def get_gallery_queue():
     files = sorted(glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*.mp4")))
     return [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
@@ -373,6 +388,7 @@ def get_unique_viewers():
     return list(unique.values())
 
 def broadcast_chunks(p):
+    # Izleyici olsa da, olmasa da arxa planda fasiləsiz oxuyur və buferi yeniləyir
     while True:
         chunk = p.stdout.read(16384)
         if not chunk:
@@ -449,7 +465,7 @@ def stop_camera_internal():
                 pass
 
 def broadcast_loop():
-    idx = 0
+    idx = load_saved_index()
     while True:
         if state["camera_live"]:
             if time.time() - state["cam_last_ping"] > 15:
@@ -492,19 +508,20 @@ def broadcast_loop():
         if idx >= len(VIDEOS):
             idx = 0
 
+        save_current_index(idx)
         state["mode"] = f"AVTOMATIK 24/7 EFIR ({idx + 1}/{len(VIDEOS)})"
         url = VIDEOS[idx]
         play_single_video(url)
 
         if not state["override_url"] and not state["camera_live"] and not get_gallery_queue() and VIDEOS:
             idx = (idx + 1) % len(VIDEOS)
+            save_current_index(idx)
 
 @app.on_event("startup")
 def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
 
-# --- EPG (XMLTV) YAYIM MELUMATI ENDPOINTI ---
 @app.get("/epg.xml")
 def get_epg_xml():
     az_tz = timezone(timedelta(hours=4))
@@ -545,7 +562,6 @@ def get_epg_xml():
 
     return Response(content=xml_content, media_type="application/xml; charset=utf-8")
 
-# --- LOQO SEKLI YUKLEME VE SILME API ---
 @app.post("/api/upload_logo")
 async def api_upload_logo(request: Request):
     try:
@@ -579,7 +595,6 @@ def api_delete_logo():
             pass
     return {"ok": True}
 
-# --- QALEREYADAN BIR NECE VIDEO YUKLEME VE NOVBEYE SALMA API ---
 @app.post("/api/upload_play")
 async def api_upload_play(request: Request):
     try:
@@ -613,7 +628,6 @@ async def api_upload_play(request: Request):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-# --- TELEFON KAMERASI API ---
 @app.post("/api/cam_start")
 def api_cam_start():
     stop_camera_internal()
@@ -689,7 +703,6 @@ def api_cam_stop():
     stop_camera_internal()
     return {"ok": True}
 
-# --- REJISSOR PULTU (/admin) ---
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel():
     playlist_rows = ""
@@ -719,7 +732,7 @@ def admin_panel():
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
     cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib (YouTube bloklasa əlavə edin)"
-    gh_badge = "✅ GitHub Yaddaşı Aktivdir (Silinməyəcək)" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı (Render-də vergülsüz yoxlayın)"
+    gh_badge = "✅ GitHub Yaddaşı Aktivdir (Silinməyəcək)" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı"
     q_count = len(get_gallery_queue())
 
     html = f"""
@@ -767,7 +780,7 @@ def admin_panel():
         <h2>📺 OmTv — Efir İdarəetmə Pultu</h2>
 
         <div class="card">
-            <span class="live-badge">● CANLI EFİR (ANI AÇILIŞ AKTİVDİR)</span>
+            <span class="live-badge">● CANLI EFİR (24/7 ARXA PLAN AKTİVDİR)</span>
             <div class="gh-badge">{gh_badge}</div>
             <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
             <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
@@ -779,7 +792,6 @@ def admin_panel():
             </div>
         </div>
 
-        <!-- QALEREYADAN 10-A QEDER VIDEO SECIB ARD-ARDA YAYIMLAMA -->
         <div class="card">
             <h3>📱 Telefonun Qalereyasından Video Yayımla (1–10 Video)</h3>
             <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Eyni anda <b>10 dənəyə qədər</b> video seçin. Yüklənəndən sonra paneldən çıxsanız belə hamısı <b>ard-arda sona qədər</b> yayımlanacaq və bitəndə avtomatik 24/7 siyahıya qayıdacaq:</p>
@@ -791,7 +803,6 @@ def admin_panel():
             <div id="upload_status"></div>
         </div>
 
-        <!-- LINK YAYIMLAMA (YOUTUBE VE YA MP4) -->
         <div class="card">
             <h3>▶️ YouTube və ya Video Linki Yayımla (1 Dəfəlik)</h3>
             <input type="text" id="custom_url" placeholder="https://www.youtube.com/watch?v=... və ya https://youtu.be/...">
@@ -799,7 +810,6 @@ def admin_panel():
             <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
 
-        <!-- YOUTUBE COOKIES -->
         <div class="card">
             <h3>🍪 YouTube Cookies (Bot Blokunu Keçmək)</h3>
             <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{cookie_badge}:</p>
@@ -807,7 +817,6 @@ def admin_panel():
             <button type="button" class="btn-epg" onclick="saveCookies()">💾 YOUTUBE COOKIES SAXLA</button>
         </div>
 
-        <!-- EPG / YAYIM HAQQINDA MELUMAT -->
         <div class="card">
             <h3>📅 Veriliş Haqqında Məlumat (EPG)</h3>
             <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı">
@@ -819,7 +828,6 @@ def admin_panel():
             <button type="button" class="btn-epg" onclick="saveEpg()">💾 YAYIM MƏLUMATINI YENİLƏ</button>
         </div>
 
-        <!-- SAG YUXARI KANAL LOQOSU (SEKIL) -->
         <div class="card">
             <h3>🖼️ Sağ Yuxarı Kanal Loqosu (OmTv Şəkli)</h3>
             <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge}:</p>
@@ -829,14 +837,12 @@ def admin_panel():
             <div id="logo_status"></div>
         </div>
 
-        <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
         <div class="card">
             <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
             <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: OmTv CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
             <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
         </div>
 
-        <!-- TELEFON KAMERASI ILƏ CANLI YAYIM -->
         <div class="card">
             <h3>📹 Telefon Kamerası ilə Canlı Yayım</h3>
             <select id="cam_facing">
@@ -849,7 +855,6 @@ def admin_panel():
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
-        <!-- 24/7 SIYAHI IDAREETMESI -->
         <div class="card">
             <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et (YouTube / MP4)</h3>
             <input type="text" id="new_video_url" placeholder="https://youtu.be/... və ya https://files.catbox.moe/...">
