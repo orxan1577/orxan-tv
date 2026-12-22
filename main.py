@@ -2,15 +2,20 @@ import os
 import json
 import time
 import glob
-import shutil
+import base64
 import threading
 import subprocess
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone, timedelta
 from collections import deque
 from fastapi import FastAPI, Body, Request
 from fastapi.responses import StreamingResponse, HTMLResponse, Response
 
 app = FastAPI()
+
+GITHUB_REPO = "orxan1577/orxan-tv"
+GITHUB_BRANCH = "main"
 
 PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
@@ -44,8 +49,98 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ii55o1.mp4",
 ]
 
+# --- GITHUB YADDAS SINXRONIZASIYASI ---
+github_sync_lock = threading.Lock()
+
+def get_github_token() -> str:
+    return (os.environ.get("GITHUB_TOKEN") or "").strip()
+
+def _github_upsert_worker(repo_path: str, raw_bytes: bytes, commit_msg: str):
+    token = get_github_token()
+    if not token:
+        return
+    with github_sync_lock:
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": "ORXAN-TV-Panel",
+            "Content-Type": "application/json"
+        }
+        sha = None
+        try:
+            req_get = urllib.request.Request(f"{api_url}?ref={GITHUB_BRANCH}", headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=15) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+                sha = info.get("sha")
+        except Exception:
+            sha = None
+
+        payload = {
+            "message": commit_msg,
+            "content": base64.b64encode(raw_bytes).decode("ascii"),
+            "branch": GITHUB_BRANCH
+        }
+        if sha:
+            payload["sha"] = sha
+
+        try:
+            req_put = urllib.request.Request(
+                api_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="PUT"
+            )
+            with urllib.request.urlopen(req_put, timeout=20):
+                pass
+        except Exception:
+            pass
+
+def _github_delete_worker(repo_path: str, commit_msg: str):
+    token = get_github_token()
+    if not token:
+        return
+    with github_sync_lock:
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": "ORXAN-TV-Panel",
+            "Content-Type": "application/json"
+        }
+        try:
+            req_get = urllib.request.Request(f"{api_url}?ref={GITHUB_BRANCH}", headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=15) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+                sha = info.get("sha")
+            if not sha:
+                return
+            payload = {
+                "message": commit_msg,
+                "sha": sha,
+                "branch": GITHUB_BRANCH
+            }
+            req_del = urllib.request.Request(
+                api_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="DELETE"
+            )
+            with urllib.request.urlopen(req_del, timeout=20):
+                pass
+        except Exception:
+            pass
+
+def sync_file_to_github(repo_path: str, raw_bytes: bytes, commit_msg: str):
+    if get_github_token():
+        threading.Thread(target=_github_upsert_worker, args=(repo_path, raw_bytes, commit_msg), daemon=True).start()
+
+def delete_file_from_github(repo_path: str, commit_msg: str):
+    if get_github_token():
+        threading.Thread(target=_github_delete_worker, args=(repo_path, commit_msg), daemon=True).start()
+
+# --- QALEREYA NOVBESI ---
 def get_gallery_queue():
-    """Yuklenmis ve novbede gozleyen qalereya videolarini sirayla qaytarir"""
     files = sorted(glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*.mp4")))
     return [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
 
@@ -108,12 +203,15 @@ def load_epg() -> dict:
                     }
         except Exception:
             pass
-    save_epg(DEFAULT_EPG)
+    save_epg(DEFAULT_EPG, sync_gh=False)
     return dict(DEFAULT_EPG)
 
-def save_epg(epg_data: dict):
-    with open(EPG_FILE, "w", encoding="utf-8") as f:
-        json.dump(epg_data, f, ensure_ascii=False, indent=2)
+def save_epg(epg_data: dict, sync_gh=True):
+    raw = json.dumps(epg_data, ensure_ascii=False, indent=2).encode("utf-8")
+    with open(EPG_FILE, "wb") as f:
+        f.write(raw)
+    if sync_gh:
+        sync_file_to_github(EPG_FILE, raw, "Update EPG from admin panel")
 
 CURRENT_EPG = load_epg()
 
@@ -124,19 +222,20 @@ def load_ticker() -> str:
                 return f.read().strip()
         except Exception:
             pass
-    save_ticker(DEFAULT_TICKER)
+    save_ticker(DEFAULT_TICKER, sync_gh=False)
     return DEFAULT_TICKER
 
-def save_ticker(text: str):
+def save_ticker(text: str, sync_gh=True):
     clean = text.replace("\n", " ").replace("\r", " ").strip()
-    with open(TICKER_FILE, "w", encoding="utf-8") as f:
-        if clean:
-            f.write(clean + "     •     ")
-        else:
-            f.write(" ")
+    out_str = (clean + "     •     ") if clean else " "
+    raw = out_str.encode("utf-8")
+    with open(TICKER_FILE, "wb") as f:
+        f.write(raw)
+    if sync_gh:
+        sync_file_to_github(TICKER_FILE, raw, "Update ticker from admin panel")
 
 CURRENT_TICKER = load_ticker()
-save_ticker(CURRENT_TICKER)
+save_ticker(CURRENT_TICKER, sync_gh=False)
 
 def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
@@ -190,21 +289,24 @@ def load_videos():
                     return data
         except Exception:
             pass
-    save_videos(DEFAULT_VIDEOS)
+    save_videos(DEFAULT_VIDEOS, sync_gh=False)
     return list(DEFAULT_VIDEOS)
 
-def save_videos(video_list):
-    with open(PLAYLIST_FILE, "w", encoding="utf-8") as f:
-        json.dump(video_list, f, ensure_ascii=False, indent=2)
+def save_videos(video_list, sync_gh=True):
+    raw = json.dumps(video_list, ensure_ascii=False, indent=2).encode("utf-8")
+    with open(PLAYLIST_FILE, "wb") as f:
+        f.write(raw)
+    if sync_gh:
+        sync_file_to_github(PLAYLIST_FILE, raw, "Update playlist from admin panel")
 
 VIDEOS = load_videos()
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
 
 clients = []
+instant_buffer = deque(maxlen=16)
 lock = threading.Lock()
 cam_lock = threading.Lock()
-gallery_lock = threading.Lock()
 
 state = {
     "mode": "AVTOMATIK 24/7 EFIR",
@@ -272,14 +374,15 @@ def get_unique_viewers():
 
 def broadcast_chunks(p):
     while True:
-        chunk = p.stdout.read(32768)
+        chunk = p.stdout.read(16384)
         if not chunk:
             break
         with lock:
+            instant_buffer.append(chunk)
             for c in list(clients):
                 q = c["queue"]
                 q.append(chunk)
-                if len(q) > 100:
+                if len(q) > 150:
                     q.popleft()
 
 def play_single_video(url, display_label=None):
@@ -288,13 +391,13 @@ def play_single_video(url, display_label=None):
     stream_urls, err = resolve_stream_urls(url)
     if not stream_urls:
         state["current_url"] = f"⚠️ Açılmadı ({err}): {url}"
-        time.sleep(3)
+        time.sleep(2)
         return
 
     audio_idx = 1 if len(stream_urls) > 1 else 0
     extra_inputs, filter_args = build_ffmpeg_video_args(854, 480, audio_input_index=audio_idx)
 
-    cmd = ["ffmpeg"]
+    cmd = ["ffmpeg", "-probesize", "32768", "-analyzeduration", "500000"]
     for s_url in stream_urls:
         if str(s_url).startswith("http"):
             cmd.extend(["-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
@@ -306,17 +409,21 @@ def play_single_video(url, display_label=None):
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
-        "-g", "30",
-        "-keyint_min", "30",
+        "-profile:v", "baseline",
+        "-level", "3.1",
+        "-g", "15",
+        "-keyint_min", "15",
         "-sc_threshold", "0",
-        "-b:v", "1200k",
-        "-maxrate", "1200k",
-        "-bufsize", "2400k",
+        "-b:v", "1100k",
+        "-maxrate", "1100k",
+        "-bufsize", "1600k",
         "-c:a", "aac",
         "-b:a", "128k",
         "-ar", "44100",
         "-ac", "2",
-        "-mpegts_flags", "+resend_headers",
+        "-muxdelay", "0",
+        "-muxpreload", "0",
+        "-mpegts_flags", "+resend_headers+initial_discontinuity",
         "-f", "mpegts",
         "pipe:1"
     ])
@@ -344,7 +451,6 @@ def stop_camera_internal():
 def broadcast_loop():
     idx = 0
     while True:
-        # 1. Telefon kamerasi aktivdirse
         if state["camera_live"]:
             if time.time() - state["cam_last_ping"] > 15:
                 stop_camera_internal()
@@ -352,7 +458,6 @@ def broadcast_loop():
                 time.sleep(0.2)
                 continue
 
-        # 2. Qalereya novbesinde video varsa, hamisini ard-arda sona qeder yayimlayir
         q_files = get_gallery_queue()
         if q_files:
             next_file = q_files[0]
@@ -362,7 +467,6 @@ def broadcast_loop():
             state["mode"] = f"📱 QALEREYA YAYIMI (Növbədə {remaining} video qalıb)"
             play_single_video(next_file, f"📱 Qalereya Videosu: {orig_name}")
             state["playing_gallery"] = False
-            # Video sona catandan sonra silirik ki, novbedeki videoya kecsin
             try:
                 if os.path.exists(next_file):
                     os.remove(next_file)
@@ -370,7 +474,6 @@ def broadcast_loop():
                 pass
             continue
 
-        # 3. Tecili 1 defelik link verilibse
         if state["override_url"]:
             special_url = state["override_url"]
             special_label = state["override_label"]
@@ -380,7 +483,6 @@ def broadcast_loop():
             play_single_video(special_url, special_label)
             continue
 
-        # 4. 24/7 Avtomatik Siyahi
         if not VIDEOS:
             state["mode"] = "SIYAHI BOSDUR (LINK ELAVE EDIN)"
             state["current_url"] = "-"
@@ -447,18 +549,18 @@ def get_epg_xml():
 @app.post("/api/upload_logo")
 async def api_upload_logo(request: Request):
     try:
+        data = await request.body()
+        if not data:
+            return {"ok": False, "error": "Şəkil boşdur"}
         with open(LOGO_IMAGE_FILE, "wb") as f:
-            async for chunk in request.stream():
-                if chunk:
-                    f.write(chunk)
-        if has_logo_image():
-            if state["process"]:
-                try:
-                    state["process"].terminate()
-                except Exception:
-                    pass
-            return {"ok": True}
-        return {"ok": False, "error": "Şəkil boşdur"}
+            f.write(data)
+        sync_file_to_github(LOGO_IMAGE_FILE, data, "Upload channel logo from admin panel")
+        if state["process"]:
+            try:
+                state["process"].terminate()
+            except Exception:
+                pass
+        return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -469,6 +571,7 @@ def api_delete_logo():
             os.remove(LOGO_IMAGE_FILE)
         except Exception:
             pass
+    delete_file_from_github(LOGO_IMAGE_FILE, "Delete channel logo from admin panel")
     if state["process"]:
         try:
             state["process"].terminate()
@@ -495,11 +598,8 @@ async def api_upload_play(request: Request):
                     f.write(chunk)
 
         if os.path.exists(temp_part) and os.path.getsize(temp_part) > 0:
-            # Tam yuklenib bitenden sonra .mp4 adina ceviririk ki, yarimciq baslamasin
             os.replace(temp_part, final_path)
             stop_camera_internal()
-            # Eger hazirda 24/7 siyahi gedirse dərhal dayandirib qalereyaya kecirik;
-            # yox eger artiq qalereya videosu gedirse onu kesmirik, novbeye dusur!
             if not state["playing_gallery"] and state["process"]:
                 try:
                     state["process"].terminate()
@@ -527,7 +627,7 @@ def api_cam_start():
             state["process"].terminate()
         except Exception:
             pass
-    time.sleep(0.3)
+    time.sleep(0.2)
 
     extra_inputs, filter_args = build_ffmpeg_video_args(640, 480, audio_input_index=0)
     cmd = [
@@ -541,19 +641,22 @@ def api_cam_start():
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
+        "-profile:v", "baseline",
         "-r", "24",
-        "-g", "24",
-        "-keyint_min", "24",
+        "-g", "15",
+        "-keyint_min", "15",
         "-sc_threshold", "0",
         "-b:v", "1000k",
         "-maxrate", "1000k",
-        "-bufsize", "2000k",
+        "-bufsize", "1500k",
         "-af", "aresample=async=1:first_pts=0",
         "-c:a", "aac",
         "-b:a", "128k",
         "-ar", "44100",
         "-ac", "2",
-        "-mpegts_flags", "+resend_headers",
+        "-muxdelay", "0",
+        "-muxpreload", "0",
+        "-mpegts_flags", "+resend_headers+initial_discontinuity",
         "-f", "mpegts",
         "pipe:1"
     ])
@@ -616,6 +719,7 @@ def admin_panel():
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
     cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib (YouTube bloklasa əlavə edin)"
+    gh_badge = "✅ GitHub Yaddaşı Aktivdir (Silinməyəcək)" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı (Render-də vergülsüz yoxlayın)"
     q_count = len(get_gallery_queue())
 
     html = f"""
@@ -629,6 +733,7 @@ def admin_panel():
             body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; max-width: 620px; margin: auto; }}
             .card {{ background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155; }}
             .live-badge {{ background: #ef4444; color: white; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 13px; }}
+            .gh-badge {{ font-size: 12px; color: #4ade80; font-weight: bold; margin-top: 6px; }}
             .viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
             .device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
             .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
@@ -662,7 +767,8 @@ def admin_panel():
         <h2>📺 OmTv — Efir İdarəetmə Pultu</h2>
 
         <div class="card">
-            <span class="live-badge">● CANLI EFİR</span>
+            <span class="live-badge">● CANLI EFİR (ANI AÇILIŞ AKTİVDİR)</span>
+            <div class="gh-badge">{gh_badge}</div>
             <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
             <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
             <p style="word-break: break-all; font-size: 13px; color: #94a3b8;"><b>Hazırda gedir:</b> <span id="cur_url">{state["current_url"]}</span></p>
@@ -781,12 +887,12 @@ def admin_panel():
                 if (!file) return alert('Zəhmət olmasa qalereyadan OmTv loqo şəklini seçin!');
                 const statusEl = document.getElementById('logo_status');
                 statusEl.style.color = '#38bdf8';
-                statusEl.innerText = 'Loqo yüklənir...';
+                statusEl.innerText = 'Loqo yüklənir və GitHub yaddaşına yazılır...';
 
                 const res = await fetch('/api/upload_logo', {{ method: 'POST', body: file }});
                 const data = await res.json();
                 if (data.ok) {{
-                    alert('✅ OmTv loqosu efirə yerləşdirildi!');
+                    alert('✅ OmTv loqosu efirə yerləşdirildi və həmişəlik yaddaşa yazıldı!');
                     window.location.reload();
                 }} else {{
                     statusEl.style.color = '#f87171';
@@ -824,7 +930,7 @@ def admin_panel():
             }}
 
             function deleteVideo(idx) {{
-                if (confirm('Bu videonu 24/7 siyahıdan silmək istəyirsiniz?')) {{
+                if (confirm('Bu videonu 24/7 siyahıdan həmişəlik silmək istəyirsiniz?')) {{
                     sendJson('/api/delete_video', {{ index: idx }});
                 }}
             }}
@@ -1128,13 +1234,15 @@ def home():
 def client_stream(client_obj):
     q = client_obj["queue"]
     with lock:
+        for pre_chunk in instant_buffer:
+            q.append(pre_chunk)
         clients.append(client_obj)
     try:
         while True:
             if q:
                 yield q.popleft()
             else:
-                time.sleep(0.01)
+                time.sleep(0.005)
     finally:
         with lock:
             if client_obj in clients:
