@@ -4,14 +4,13 @@ import time
 import threading
 import subprocess
 from collections import deque
-from fastapi import FastAPI, Form, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Body, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, HTMLResponse
 
 app = FastAPI()
 
 PLAYLIST_FILE = "videos.json"
 
-# Ilkin 12 video (server ilk defe acilanda bu siyahidan baslayir)
 DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ryxzkf.mp4",
     "https://files.catbox.moe/0k22w7.mp4",
@@ -59,7 +58,6 @@ state = {
 }
 
 def broadcast_chunks(p):
-    """FFmpeg-den cixan goruntunu butun izleyicilere paylayir"""
     while True:
         chunk = p.stdout.read(32768)
         if not chunk:
@@ -71,7 +69,6 @@ def broadcast_chunks(p):
                     q.popleft()
 
 def play_single_video(url):
-    """Tek bir video linkini canli yayimlayir"""
     state["current_url"] = url
     p = subprocess.Popen(
         [
@@ -106,7 +103,6 @@ def play_single_video(url):
     state["process"] = None
 
 def broadcast_loop():
-    """24/7 Efir Idareetme Dongusu"""
     idx = 0
     while True:
         if state["camera_live"]:
@@ -218,14 +214,8 @@ def admin_panel():
                 <div class="list-url">{v}</div>
             </div>
             <div class="list-actions">
-                <form method="post" action="/play" style="margin:0;">
-                    <input type="hidden" name="video_url" value="{v}">
-                    <button type="submit" class="btn-icon btn-play" title="İndi Efirə Ver">▶</button>
-                </form>
-                <form method="post" action="/delete_video" style="margin:0;" onsubmit="return confirm('Bu videonu 24/7 siyahıdan silmək istəyirsiniz?');">
-                    <input type="hidden" name="index" value="{i}">
-                    <button type="submit" class="btn-icon btn-del" title="Siyahıdan Sil">🗑</button>
-                </form>
+                <button type="button" class="btn-icon btn-play" onclick="playUrl('{v}')" title="İndi Efirə Ver">▶</button>
+                <button type="button" class="btn-icon btn-del" onclick="deleteVideo({i})" title="Siyahıdan Sil">🗑</button>
             </div>
         </div>
         """
@@ -254,7 +244,7 @@ def admin_panel():
             .btn-auto {{ width: 100%; padding: 11px; background: #f59e0b; color: black; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
             .list-item {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #334155; gap: 10px; }}
             .list-info {{ overflow: hidden; }}
-            .list-url {{ font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }}
+            .list-url {{ font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 310px; }}
             .list-actions {{ display: flex; gap: 6px; flex-shrink: 0; }}
             .btn-icon {{ padding: 8px 12px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }}
             .btn-play {{ background: #22c55e; color: black; }}
@@ -271,7 +261,6 @@ def admin_panel():
             <p style="word-break: break-all; font-size: 13px; color: #94a3b8;"><b>Hazırda gedir:</b> <span id="cur_url">{state["current_url"]}</span></p>
         </div>
 
-        <!-- TELEFON KAMERASI -->
         <div class="card">
             <h3>📹 Telefon Kamerası ilə Canlı Yayım</h3>
             <select id="cam_facing">
@@ -283,31 +272,58 @@ def admin_panel():
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
-        <!-- BIRDEFELIK TECILI VIDEO -->
         <div class="card">
             <h3>⚡ Təcili Video Yayımla (1 Dəfəlik)</h3>
-            <form method="post" action="/play">
-                <input type="text" name="video_url" placeholder="https://files.catbox.moe/xxxxxx.mp4" required>
-                <button type="submit" class="btn-live">🚀 İNDİ EFİRƏ VER</button>
-            </form>
-            <form method="post" action="/auto">
-                <button type="submit" class="btn-auto">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
-            </form>
+            <input type="text" id="custom_url" placeholder="https://files.catbox.moe/xxxxxx.mp4">
+            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER</button>
+            <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
 
-        <!-- 24/7 SIYAHINI IDARE ET (ELAVE ET / SIL) -->
         <div class="card">
             <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et</h3>
-            <form method="post" action="/add_video">
-                <input type="text" name="new_url" placeholder="https://files.catbox.moe/yeni_video.mp4" required>
-                <button type="submit" class="btn-add">➕ SİYAHIYA ƏLAVƏ ET</button>
-            </form>
+            <input type="text" id="new_video_url" placeholder="https://files.catbox.moe/yeni_video.mp4">
+            <button type="button" class="btn-add" onclick="addVideo()">➕ SİYAHIYA ƏLAVƏ ET</button>
 
             <h3 style="margin-top: 18px;">📋 24/7 Efir Siyahısı ({len(VIDEOS)} video)</h3>
             {playlist_rows}
         </div>
 
         <script>
+            async function sendJson(url, payload) {{
+                await fetch(url, {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify(payload)
+                }});
+                window.location.reload();
+            }}
+
+            function playUrl(u) {{
+                sendJson('/api/play', {{ video_url: u }});
+            }}
+
+            function playCustomInput() {{
+                const u = document.getElementById('custom_url').value.trim();
+                if (!u) return alert('Link daxil edin!');
+                playUrl(u);
+            }}
+
+            function backAuto() {{
+                sendJson('/api/auto', {{}});
+            }}
+
+            function addVideo() {{
+                const u = document.getElementById('new_video_url').value.trim();
+                if (!u) return alert('Link daxil edin!');
+                sendJson('/api/add_video', {{ new_url: u }});
+            }}
+
+            function deleteVideo(idx) {{
+                if (confirm('Bu videonu 24/7 siyahıdan silmək istəyirsiniz?')) {{
+                    sendJson('/api/delete_video', {{ index: idx }});
+                }}
+            }}
+
             let mediaRecorder = null;
             let localStream = null;
             let ws = null;
@@ -382,46 +398,48 @@ def admin_panel():
     """
     return html
 
-@app.post("/add_video", response_class=HTMLResponse)
-def add_video(new_url: str = Form(...)):
-    clean_url = new_url.strip()
+@app.post("/api/add_video")
+def api_add_video(data: dict = Body(...)):
+    clean_url = str(data.get("new_url", "")).strip()
     if clean_url and clean_url not in VIDEOS:
         VIDEOS.append(clean_url)
         save_videos(VIDEOS)
-    return '<script>window.location.href = "/admin";</script>'
+    return {"ok": True}
 
-@app.post("/delete_video", response_class=HTMLResponse)
-def delete_video(index: int = Form(...)):
-    if 0 <= index < len(VIDEOS):
-        removed = VIDEOS.pop(index)
+@app.post("/api/delete_video")
+def api_delete_video(data: dict = Body(...)):
+    idx = int(data.get("index", -1))
+    if 0 <= idx < len(VIDEOS):
+        removed = VIDEOS.pop(idx)
         save_videos(VIDEOS)
-        # Eger silinen video hazirda efirde gedirdise, derhal dayandirib novbetine kecir
         if state["current_url"] == removed and state["process"]:
             try:
                 state["process"].terminate()
             except Exception:
                 pass
-    return '<script>window.location.href = "/admin";</script>'
+    return {"ok": True}
 
-@app.post("/play", response_class=HTMLResponse)
-def play_custom(video_url: str = Form(...)):
-    state["override_url"] = video_url.strip()
-    if state["process"]:
-        try:
-            state["process"].terminate()
-        except Exception:
-            pass
-    return '<script>window.location.href = "/admin";</script>'
+@app.post("/api/play")
+def api_play(data: dict = Body(...)):
+    u = str(data.get("video_url", "")).strip()
+    if u:
+        state["override_url"] = u
+        if state["process"]:
+            try:
+                state["process"].terminate()
+            except Exception:
+                pass
+    return {"ok": True}
 
-@app.post("/auto", response_class=HTMLResponse)
-def back_to_auto():
+@app.post("/api/auto")
+def api_auto():
     state["override_url"] = None
     if state["process"]:
         try:
             state["process"].terminate()
         except Exception:
             pass
-    return '<script>window.location.href = "/admin";</script>'
+    return {"ok": True}
 
 @app.get("/stats")
 def stats():
