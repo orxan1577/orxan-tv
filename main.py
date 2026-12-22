@@ -10,6 +10,10 @@ from fastapi.responses import StreamingResponse, HTMLResponse
 app = FastAPI()
 
 PLAYLIST_FILE = "videos.json"
+TICKER_FILE = "ticker.txt"
+GALLERY_TEMP_FILE = "/tmp/gallery_live.mp4"
+
+DEFAULT_TICKER = "ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR! • REKLAM VƏ ƏLAQƏ ÜÇÜN: 050 893 24 36 • "
 
 DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ryxzkf.mp4",
@@ -25,6 +29,42 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ynx5ww.mp4",
     "https://files.catbox.moe/ii55o1.mp4",
 ]
+
+def load_ticker() -> str:
+    if os.path.exists(TICKER_FILE):
+        try:
+            with open(TICKER_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    save_ticker(DEFAULT_TICKER)
+    return DEFAULT_TICKER
+
+def save_ticker(text: str):
+    clean = text.replace("\n", " ").replace("\r", " ").strip()
+    # FFMPEG drawtext textfile fayli deyisende avtomatik oxuyur
+    with open(TICKER_FILE, "w", encoding="utf-8") as f:
+        if clean:
+            f.write(clean + "     •     ")
+        else:
+            f.write(" ")
+
+# Server acilanda ticker.txt faylini hazirlayiriq
+CURRENT_TICKER = load_ticker()
+save_ticker(CURRENT_TICKER)
+
+def get_video_filter(width=854, height=480) -> str:
+    """Videonu olcuye salir ve asagisinda 24/7 qacan yazi elave edir"""
+    base = f"scale={width}:{height},format=yuv420p"
+    if not CURRENT_TICKER.strip():
+        return base
+    # Asagida qara lent + sagdan sola axan ag yazi (reload=1 ile canli yenilenir)
+    return (
+        f"{base},"
+        f"drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
+        f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
+        f"y=h-27:x=w-mod(t*90\\,w+tw)"
+    )
 
 def load_videos():
     if os.path.exists(PLAYLIST_FILE):
@@ -54,11 +94,54 @@ state = {
     "mode": "AVTOMATIK 24/7 EFIR",
     "current_url": "",
     "override_url": None,
+    "override_label": None,
     "camera_live": False,
     "cam_last_ping": 0.0,
     "process": None,
     "cam_process": None
 }
+
+def parse_device_info(user_agent: str) -> str:
+    ua = (user_agent or "").lower()
+    if not ua:
+        return "📺 IPTV Pleyer (Naməlum)"
+    if "televizo" in ua:
+        return "📱 Televizo Pleyer"
+    if "tivimate" in ua:
+        return "📺 TiviMate (TV Box / Android TV)"
+    if "ott" in ua or "navigator" in ua:
+        return "📺 OTT Navigator"
+    if "smarters" in ua or "smart" in ua:
+        return "📱 IPTV Smart Player"
+    if "vlc" in ua or "libvlc" in ua:
+        return "💻 VLC Media Player"
+    if "exoplayer" in ua or "dalvik" in ua:
+        return "📱 Android IPTV Pleyer"
+    if "tizen" in ua or "samsung" in ua:
+        return "📺 Samsung Smart TV"
+    if "webos" in ua or "lg" in ua:
+        return "📺 LG Smart TV"
+    if "iphone" in ua or "ipad" in ua or "cfnetwork" in ua or "avfoundation" in ua:
+        return "🍏 iPhone / iPad"
+    if "android" in ua:
+        return "📱 Android Cihaz"
+    if "windows" in ua or "chrome" in ua or "safari" in ua or "mozilla" in ua:
+        return "🌐 Veb Brauzer"
+    return f"📡 {user_agent[:35]}"
+
+def get_unique_viewers():
+    with lock:
+        snapshot = list(clients)
+    unique = {}
+    for c in snapshot:
+        ip = c["ip"]
+        if ip not in unique:
+            unique[ip] = {
+                "ip": ip,
+                "device": c["device"],
+                "raw_ua": c["raw_ua"]
+            }
+    return list(unique.values())
 
 def broadcast_chunks(p):
     while True:
@@ -66,40 +149,42 @@ def broadcast_chunks(p):
         if not chunk:
             break
         with lock:
-            for q in list(clients):
+            for c in list(clients):
+                q = c["queue"]
                 q.append(chunk)
                 if len(q) > 100:
                     q.popleft()
 
-def play_single_video(url):
-    state["current_url"] = url
-    p = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-user_agent", UA,
-            "-re",
-            "-i", url,
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
-            "-g", "30",
-            "-keyint_min", "30",
-            "-sc_threshold", "0",
-            "-b:v", "1200k",
-            "-maxrate", "1200k",
-            "-bufsize", "2400k",
-            "-s", "854x480",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-mpegts_flags", "+resend_headers",
-            "-f", "mpegts",
-            "pipe:1"
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL
-    )
+def play_single_video(url, display_label=None):
+    state["current_url"] = display_label if display_label else url
+
+    cmd = ["ffmpeg"]
+    if str(url).startswith("http"):
+        cmd.extend(["-user_agent", UA])
+
+    cmd.extend([
+        "-re",
+        "-i", url,
+        "-vf", get_video_filter(854, 480),
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-g", "30",
+        "-keyint_min", "30",
+        "-sc_threshold", "0",
+        "-b:v", "1200k",
+        "-maxrate", "1200k",
+        "-bufsize", "2400k",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-mpegts_flags", "+resend_headers",
+        "-f", "mpegts",
+        "pipe:1"
+    ])
+
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     state["process"] = p
     broadcast_chunks(p)
     p.wait()
@@ -123,7 +208,6 @@ def broadcast_loop():
     idx = 0
     while True:
         if state["camera_live"]:
-            # Eger telefon baglanibsa ve 15 saniye paket gelmeyibse avtomatik videolara qayit
             if time.time() - state["cam_last_ping"] > 15:
                 stop_camera_internal()
             else:
@@ -132,9 +216,11 @@ def broadcast_loop():
 
         if state["override_url"]:
             special_url = state["override_url"]
+            special_label = state["override_label"]
             state["override_url"] = None
+            state["override_label"] = None
             state["mode"] = "XUSUSI VIDEO YAYIMI"
-            play_single_video(special_url)
+            play_single_video(special_url, special_label)
             continue
 
         if not VIDEOS:
@@ -158,7 +244,30 @@ def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
 
-# --- TELEFON KAMERASI API (HTTP AXIN - QIRILMAZ) ---
+# --- QALEREYADAN VIDEO YUKLEME VE YAYIMLAMA API ---
+@app.post("/api/upload_play")
+async def api_upload_play(request: Request):
+    try:
+        with open(GALLERY_TEMP_FILE, "wb") as f:
+            async for chunk in request.stream():
+                if chunk:
+                    f.write(chunk)
+
+        if os.path.exists(GALLERY_TEMP_FILE) and os.path.getsize(GALLERY_TEMP_FILE) > 0:
+            stop_camera_internal()
+            state["override_url"] = GALLERY_TEMP_FILE
+            state["override_label"] = "📱 Telefon Qalereyasından Seçilən Video"
+            if state["process"]:
+                try:
+                    state["process"].terminate()
+                except Exception:
+                    pass
+            return {"ok": True}
+        return {"ok": False, "error": "Fayl boşdur"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# --- TELEFON KAMERASI API ---
 @app.post("/api/cam_start")
 def api_cam_start():
     stop_camera_internal()
@@ -179,10 +288,10 @@ def api_cam_start():
             "ffmpeg",
             "-fflags", "+genpts+discardcorrupt",
             "-i", "pipe:0",
+            "-vf", get_video_filter(640, 480),
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
-            "-pix_fmt", "yuv420p",
             "-r", "24",
             "-g", "24",
             "-keyint_min", "24",
@@ -190,7 +299,6 @@ def api_cam_start():
             "-b:v", "1000k",
             "-maxrate", "1000k",
             "-bufsize", "2000k",
-            "-s", "640x480",
             "-af", "aresample=async=1:first_pts=0",
             "-c:a", "aac",
             "-b:a", "128k",
@@ -253,6 +361,9 @@ def admin_panel():
     if not playlist_rows:
         playlist_rows = "<p style='color:#94a3b8;'>Siyahıda heç bir video yoxdur. Aşağıdan yeni link əlavə edin.</p>"
 
+    unique_now = get_unique_viewers()
+    safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
+
     html = f"""
     <!DOCTYPE html>
     <html lang="az">
@@ -265,11 +376,17 @@ def admin_panel():
             .card {{ background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155; }}
             .live-badge {{ background: #ef4444; color: white; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 13px; }}
             .viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
+            .device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
+            .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
+            .device-row:last-child {{ border-bottom: none; }}
+            .device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
             video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
-            #cam_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
-            input[type=text], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
+            #cam_status, #upload_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
+            input[type=text], input[type=file], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
+            .btn-ticker {{ width: 100%; padding: 13px; background: #eab308; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-start {{ width: 100%; padding: 13px; background: #ef4444; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-stop {{ width: 100%; padding: 13px; background: #64748b; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; display: none; margin-top: 8px; }}
+            .btn-gallery {{ width: 100%; padding: 13px; background: #a855f7; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-live {{ width: 100%; padding: 13px; background: #22c55e; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-add {{ width: 100%; padding: 13px; background: #38bdf8; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-auto {{ width: 100%; padding: 11px; background: #f59e0b; color: black; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
@@ -280,6 +397,8 @@ def admin_panel():
             .btn-icon {{ padding: 8px 12px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }}
             .btn-play {{ background: #22c55e; color: black; }}
             .btn-del {{ background: #ef4444; color: white; }}
+            .progress-wrap {{ width: 100%; background: #0f172a; border-radius: 8px; overflow: hidden; height: 12px; margin-top: 8px; display: none; border: 1px solid #475569; }}
+            .progress-bar {{ height: 100%; width: 0%; background: #a855f7; transition: width 0.2s; }}
         </style>
     </head>
     <body>
@@ -287,11 +406,35 @@ def admin_panel():
 
         <div class="card">
             <span class="live-badge">● CANLI EFİR</span>
-            <div class="viewers">👁 Canlı İzləyici: <span id="viewer_count">{len(clients)}</span> nəfər</div>
+            <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
             <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
             <p style="word-break: break-all; font-size: 13px; color: #94a3b8;"><b>Hazırda gedir:</b> <span id="cur_url">{state["current_url"]}</span></p>
+
+            <div class="device-box">
+                <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Cihazlar:</b>
+                <div id="devices_list" style="margin-top: 6px;">Yüklənir...</div>
+            </div>
         </div>
 
+        <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
+        <div class="card">
+            <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Videodan asılı olmayaraq ekranın altında dayanmadan axır (boş qoyub saxlasanız yazı gizlənər):</p>
+            <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
+            <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
+        </div>
+
+        <!-- QALEREYADAN VIDEO SECIB YAYIMLAMA -->
+        <div class="card">
+            <h3>📱 Telefonun Qalereyasından Video Yayımla</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Qalereyadan video seçin, yüklənən kimi dərhal canlı efirə veriləcək:</p>
+            <input type="file" id="gallery_file" accept="video/*">
+            <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ İNDİ EFİRƏ VER</button>
+            <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
+            <div id="upload_status"></div>
+        </div>
+
+        <!-- TELEFON KAMERASI ILƏ CANLI YAYIM -->
         <div class="card">
             <h3>📹 Telefon Kamerası ilə Canlı Yayım</h3>
             <select id="cam_facing">
@@ -304,13 +447,15 @@ def admin_panel():
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
+        <!-- LINK YAYIMLAMA -->
         <div class="card">
-            <h3>⚡ Təcili Video Yayımla (1 Dəfəlik)</h3>
+            <h3>⚡ Təcili Video Linki Yayımla (1 Dəfəlik)</h3>
             <input type="text" id="custom_url" placeholder="https://files.catbox.moe/xxxxxx.mp4">
-            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER</button>
+            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 LİNKİ EFİRƏ VER</button>
             <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
 
+        <!-- 24/7 SIYAHI IDAREETMESI -->
         <div class="card">
             <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et</h3>
             <input type="text" id="new_video_url" placeholder="https://files.catbox.moe/yeni_video.mp4">
@@ -328,6 +473,11 @@ def admin_panel():
                     body: JSON.stringify(payload)
                 }});
                 window.location.reload();
+            }}
+
+            function saveTicker() {{
+                const t = document.getElementById('ticker_input').value;
+                sendJson('/api/ticker', {{ text: t }});
             }}
 
             function playUrl(u) {{
@@ -356,6 +506,63 @@ def admin_panel():
                 }}
             }}
 
+            // --- QALEREYADAN VIDEO YUKLEME ---
+            function uploadAndPlayGallery() {{
+                const fileInput = document.getElementById('gallery_file');
+                const file = fileInput.files[0];
+                if (!file) return alert('Zəhmət olmasa əvvəlcə qalereyadan video seçin!');
+
+                const statusEl = document.getElementById('upload_status');
+                const progWrap = document.getElementById('progWrap');
+                const progBar = document.getElementById('progBar');
+                const btn = document.getElementById('btnUploadPlay');
+
+                btn.disabled = true;
+                progWrap.style.display = 'block';
+                progBar.style.width = '0%';
+                statusEl.style.color = '#38bdf8';
+                statusEl.innerText = 'Video serverə yüklənir: 0%';
+
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', '/api/upload_play', true);
+
+                xhr.upload.onprogress = function(e) {{
+                    if (e.lengthComputable) {{
+                        const pct = Math.round((e.loaded / e.total) * 100);
+                        progBar.style.width = pct + '%';
+                        statusEl.innerText = 'Video serverə yüklənir: ' + pct + '%';
+                    }}
+                }};
+
+                xhr.onload = function() {{
+                    btn.disabled = false;
+                    try {{
+                        const res = JSON.parse(xhr.responseText);
+                        if (res.ok) {{
+                            statusEl.style.color = '#4ade80';
+                            statusEl.innerText = '✅ Yükləndi! Video dərhal efirə verildi!';
+                            fileInput.value = '';
+                            updateStats();
+                        }} else {{
+                            statusEl.style.color = '#f87171';
+                            statusEl.innerText = 'Xəta: ' + (res.error || 'Yüklənmədi');
+                        }}
+                    }} catch (err) {{
+                        statusEl.style.color = '#f87171';
+                        statusEl.innerText = 'Server cavab vermədi (fayl çox böyük ola bilər).';
+                    }}
+                }};
+
+                xhr.onerror = function() {{
+                    btn.disabled = false;
+                    statusEl.style.color = '#f87171';
+                    statusEl.innerText = 'İnternet bağlantısı xətası!';
+                }};
+
+                xhr.send(file);
+            }}
+
+            // --- TELEFON KAMERASI ---
             let mediaRecorder = null;
             let localStream = null;
             let isStreaming = false;
@@ -451,20 +658,50 @@ def admin_panel():
                 document.getElementById('btnStopCam').style.display = 'none';
             }}
 
-            setInterval(async () => {{
+            async function updateStats() {{
                 try {{
                     let res = await fetch('/stats');
                     let data = await res.json();
                     document.getElementById('viewer_count').innerText = data.izleyici_sayi;
                     document.getElementById('efir_mode').innerText = data.rejim;
                     document.getElementById('cur_url').innerText = data.hazirda_gedir;
+
+                    const devBox = document.getElementById('devices_list');
+                    if (!data.cihazlar || data.cihazlar.length === 0) {{
+                        devBox.innerHTML = "<span style='color:#64748b; font-size:12px;'>Hazırda heç kim izləmir</span>";
+                    }} else {{
+                        devBox.innerHTML = data.cihazlar.map((c, idx) =>
+                            `<div class="device-row">
+                                <b>${{idx + 1}}. ${{c.device}}</b> <span style="color:#94a3b8;">(${{c.ip}})</span>
+                                <div class="device-ua">${{c.raw_ua}}</div>
+                            </div>`
+                        ).join('');
+                    }}
                 }} catch (e) {{}}
-            }}, 3000);
+            }}
+
+            updateStats();
+            setInterval(updateStats, 3000);
         </script>
     </body>
     </html>
     """
     return html
+
+@app.post("/api/ticker")
+def api_ticker(data: dict = Body(...)):
+    global CURRENT_TICKER
+    was_empty = (len(CURRENT_TICKER.strip()) == 0)
+    CURRENT_TICKER = str(data.get("text", "")).strip()
+    is_now_empty = (len(CURRENT_TICKER) == 0)
+    save_ticker(CURRENT_TICKER)
+    # Eger yazi evvel bos idise ve ya indi tam silindise, filtri yenilemek ucun cari videonu tezelenir
+    if was_empty != is_now_empty and state["process"]:
+        try:
+            state["process"].terminate()
+        except Exception:
+            pass
+    return {"ok": True}
 
 @app.post("/api/add_video")
 def api_add_video(data: dict = Body(...)):
@@ -493,6 +730,7 @@ def api_play(data: dict = Body(...)):
     if u:
         stop_camera_internal()
         state["override_url"] = u
+        state["override_label"] = None
         if state["process"]:
             try:
                 state["process"].terminate()
@@ -504,6 +742,7 @@ def api_play(data: dict = Body(...)):
 def api_auto():
     stop_camera_internal()
     state["override_url"] = None
+    state["override_label"] = None
     if state["process"]:
         try:
             state["process"].terminate()
@@ -513,9 +752,11 @@ def api_auto():
 
 @app.get("/stats")
 def stats():
+    unique_viewers = get_unique_viewers()
     return {
         "status": "ORXAN TV CANLI",
-        "izleyici_sayi": len(clients),
+        "izleyici_sayi": len(unique_viewers),
+        "cihazlar": unique_viewers,
         "rejim": state["mode"],
         "hazirda_gedir": state["current_url"]
     }
@@ -524,10 +765,10 @@ def stats():
 def home():
     return stats()
 
-def client_stream():
-    q = deque()
+def client_stream(client_obj):
+    q = client_obj["queue"]
     with lock:
-        clients.append(q)
+        clients.append(client_obj)
     try:
         while True:
             if q:
@@ -536,14 +777,25 @@ def client_stream():
                 time.sleep(0.01)
     finally:
         with lock:
-            if q in clients:
-                clients.remove(q)
+            if client_obj in clients:
+                clients.remove(client_obj)
 
 @app.get("/orxantv")
-def tv():
+def tv(request: Request):
+    forwarded = request.headers.get("x-forwarded-for")
+    client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "Naməlum IP")
+    raw_ua = request.headers.get("user-agent", "")
+
+    client_obj = {
+        "queue": deque(),
+        "ip": client_ip,
+        "device": parse_device_info(raw_ua),
+        "raw_ua": raw_ua
+    }
+
     headers = {
         "Cache-Control": "no-cache, no-store, must-revalidate",
         "Pragma": "no-cache",
         "Expires": "0",
     }
-    return StreamingResponse(client_stream(), media_type="video/mp2t", headers=headers)
+    return StreamingResponse(client_stream(client_obj), media_type="video/mp2t", headers=headers)
