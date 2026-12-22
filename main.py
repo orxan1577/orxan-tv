@@ -11,11 +11,10 @@ app = FastAPI()
 
 PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
-LOGO_FILE = "logo.txt"
+LOGO_IMAGE_FILE = "channel_logo.png"
 GALLERY_TEMP_FILE = "/tmp/gallery_live.mp4"
 
 DEFAULT_TICKER = "ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR! • REKLAM VƏ ƏLAQƏ ÜÇÜN: 050 893 24 36 • "
-DEFAULT_LOGO = "OMTV"
 
 DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ryxzkf.mp4",
@@ -50,47 +49,52 @@ def save_ticker(text: str):
         else:
             f.write(" ")
 
-def load_logo() -> str:
-    if os.path.exists(LOGO_FILE):
-        try:
-            with open(LOGO_FILE, "r", encoding="utf-8") as f:
-                return f.read().strip()
-        except Exception:
-            pass
-    save_logo(DEFAULT_LOGO)
-    return DEFAULT_LOGO
-
-def save_logo(text: str):
-    clean = text.replace("\n", " ").replace("\r", " ").strip()
-    with open(LOGO_FILE, "w", encoding="utf-8") as f:
-        f.write(clean if clean else " ")
-
 CURRENT_TICKER = load_ticker()
 save_ticker(CURRENT_TICKER)
 
-CURRENT_LOGO = load_logo()
-save_logo(CURRENT_LOGO)
+def has_logo_image() -> bool:
+    return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
-def get_video_filter(width=854, height=480) -> str:
-    """Videonu olcuye salir, sag yuxari OMTV loqosu ve asagi qacan yazi elave edir"""
-    filters = [f"scale={width}:{height},format=yuv420p"]
+def build_ffmpeg_video_args(width=854, height=480):
+    """Hem sekil loqonu (qara fonunu silerek), hem de asagi qacan yazini videoya birlesdirir"""
+    use_logo = has_logo_image()
+    use_ticker = bool(CURRENT_TICKER.strip())
 
-    # 1. Sag yuxari kuncde OMTV loqosu
-    if CURRENT_LOGO.strip():
-        filters.append(
-            f"drawtext=textfile={LOGO_FILE}:reload=1:fontcolor=white:fontsize=24:"
-            f"box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-18:y=16"
+    # Eger sekil loqo yuklenibse filter_complex isledirik
+    if use_logo:
+        # 1. Videonu olcuye salir ve varsa asagi qacan yazini elave edir
+        v_chain = f"[0:v]scale={width}:{height},format=yuv420p"
+        if use_ticker:
+            v_chain += (
+                f",drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
+                f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
+                f"y=h-27:x=w-mod(t*90\\,w+tw)"
+            )
+        v_chain += "[bg];"
+
+        # 2. Loqo seklinin olcusunu 125px edir ve qara fonunu seffaf (colorkey) edir
+        logo_chain = (
+            "[1:v]scale=125:-1,format=rgba,"
+            "colorkey=black:0.18:0.12[lg];"
+            "[bg][lg]overlay=W-w-16:14[outv]"
+        )
+        return (
+            ["-i", LOGO_IMAGE_FILE],
+            ["-filter_complex", v_chain + logo_chain, "-map", "[outv]", "-map", "0:a?"]
         )
 
-    # 2. Asagida 24/7 qacan yazi
-    if CURRENT_TICKER.strip():
+    # Eger hele sekil loqo yuklenmeyibse, adi -vf ile yazini ve ya sade OMTV yazisini verir
+    filters = [
+        f"scale={width}:{height},format=yuv420p",
+        "drawtext=text='OmTv':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-18:y=16"
+    ]
+    if use_ticker:
         filters.append(
             f"drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
             f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
             f"y=h-27:x=w-mod(t*90\\,w+tw)"
         )
-
-    return ",".join(filters)
+    return ([], ["-vf", ",".join(filters)])
 
 def load_videos():
     if os.path.exists(PLAYLIST_FILE):
@@ -183,15 +187,16 @@ def broadcast_chunks(p):
 
 def play_single_video(url, display_label=None):
     state["current_url"] = display_label if display_label else url
+    extra_inputs, filter_args = build_ffmpeg_video_args(854, 480)
 
     cmd = ["ffmpeg"]
     if str(url).startswith("http"):
         cmd.extend(["-user_agent", UA])
 
+    cmd.extend(["-re", "-i", url])
+    cmd.extend(extra_inputs)
+    cmd.extend(filter_args)
     cmd.extend([
-        "-re",
-        "-i", url,
-        "-vf", get_video_filter(854, 480),
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
@@ -270,6 +275,39 @@ def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
 
+# --- LOQO SEKLI YUKLEME VE SILME API ---
+@app.post("/api/upload_logo")
+async def api_upload_logo(request: Request):
+    try:
+        with open(LOGO_IMAGE_FILE, "wb") as f:
+            async for chunk in request.stream():
+                if chunk:
+                    f.write(chunk)
+        if has_logo_image():
+            if state["process"]:
+                try:
+                    state["process"].terminate()
+                except Exception:
+                    pass
+            return {"ok": True}
+        return {"ok": False, "error": "Şəkil boşdur"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+@app.post("/api/delete_logo")
+def api_delete_logo():
+    if os.path.exists(LOGO_IMAGE_FILE):
+        try:
+            os.remove(LOGO_IMAGE_FILE)
+        except Exception:
+            pass
+    if state["process"]:
+        try:
+            state["process"].terminate()
+        except Exception:
+            pass
+    return {"ok": True}
+
 # --- QALEREYADAN VIDEO YUKLEME VE YAYIMLAMA API ---
 @app.post("/api/upload_play")
 async def api_upload_play(request: Request):
@@ -309,35 +347,36 @@ def api_cam_start():
             pass
     time.sleep(0.3)
 
-    cam_proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-fflags", "+genpts+discardcorrupt",
-            "-i", "pipe:0",
-            "-vf", get_video_filter(640, 480),
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
-            "-r", "24",
-            "-g", "24",
-            "-keyint_min", "24",
-            "-sc_threshold", "0",
-            "-b:v", "1000k",
-            "-maxrate", "1000k",
-            "-bufsize", "2000k",
-            "-af", "aresample=async=1:first_pts=0",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-mpegts_flags", "+resend_headers",
-            "-f", "mpegts",
-            "pipe:1"
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL
-    )
+    extra_inputs, filter_args = build_ffmpeg_video_args(640, 480)
+    cmd = [
+        "ffmpeg",
+        "-fflags", "+genpts+discardcorrupt",
+        "-i", "pipe:0"
+    ]
+    cmd.extend(extra_inputs)
+    cmd.extend(filter_args)
+    cmd.extend([
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-r", "24",
+        "-g", "24",
+        "-keyint_min", "24",
+        "-sc_threshold", "0",
+        "-b:v", "1000k",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
+        "-af", "aresample=async=1:first_pts=0",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-mpegts_flags", "+resend_headers",
+        "-f", "mpegts",
+        "pipe:1"
+    ])
+
+    cam_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     state["cam_process"] = cam_proc
     threading.Thread(target=broadcast_chunks, args=(cam_proc,), daemon=True).start()
     return {"ok": True}
@@ -389,7 +428,7 @@ def admin_panel():
 
     unique_now = get_unique_viewers()
     safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
-    safe_logo_html = CURRENT_LOGO.replace('"', '&quot;')
+    logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir (şəkil yükləyə bilərsiniz)"
 
     html = f"""
     <!DOCTYPE html>
@@ -397,7 +436,7 @@ def admin_panel():
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>ORXAN TV - Efir İdarəetməsi</title>
+        <title>OmTv - Efir İdarəetməsi</title>
         <style>
             body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; max-width: 620px; margin: auto; }}
             .card {{ background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155; }}
@@ -408,9 +447,10 @@ def admin_panel():
             .device-row:last-child {{ border-bottom: none; }}
             .device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
             video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
-            #cam_status, #upload_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
+            #cam_status, #upload_status, #logo_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
             input[type=text], input[type=file], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
             .btn-logo {{ width: 100%; padding: 13px; background: #06b6d4; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
+            .btn-logo-del {{ width: 100%; padding: 10px; background: #475569; color: white; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
             .btn-ticker {{ width: 100%; padding: 13px; background: #eab308; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-start {{ width: 100%; padding: 13px; background: #ef4444; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-stop {{ width: 100%; padding: 13px; background: #64748b; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; display: none; margin-top: 8px; }}
@@ -430,7 +470,7 @@ def admin_panel():
         </style>
     </head>
     <body>
-        <h2>📺 ORXAN TV — Efir İdarəetmə Pultu</h2>
+        <h2>📺 OmTv — Efir İdarəetmə Pultu</h2>
 
         <div class="card">
             <span class="live-badge">● CANLI EFİR</span>
@@ -444,19 +484,21 @@ def admin_panel():
             </div>
         </div>
 
-        <!-- SAG YUXARI KANAL LOQOSU -->
+        <!-- SAG YUXARI KANAL LOQOSU (SEKIL) -->
         <div class="card">
-            <h3>🏷 Sağ Yuxarı Kanal Loqosu</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Ekranın sağ yuxarı küncündə görünən loqo yazısı (boş qoyub saxlasanız loqo gizlənər):</p>
-            <input type="text" id="logo_input" value="{safe_logo_html}" placeholder="OMTV">
-            <button type="button" class="btn-logo" onclick="saveLogo()">💾 LOQONU YENİLƏ</button>
+            <h3>🖼️ Sağ Yuxarı Kanal Loqosu (OmTv Şəkli)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge} — Qara fonu avtomatik silinib şəffaf şəkildə sağ yuxarı küncə yerləşdirilir:</p>
+            <input type="file" id="logo_file" accept="image/*">
+            <button type="button" class="btn-logo" onclick="uploadLogo()">📤 LOQO ŞƏKLİNİ YÜKLƏ VƏ EFİRƏ VER</button>
+            <button type="button" class="btn-logo-del" onclick="deleteLogo()">🗑 Şəkil Loqonu Sil (Yazıya Qayıt)</button>
+            <div id="logo_status"></div>
         </div>
 
         <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
         <div class="card">
             <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
             <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Videodan asılı olmayaraq ekranın altında dayanmadan axır (boş qoyub saxlasanız yazı gizlənər):</p>
-            <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
+            <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: OmTv CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
             <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
         </div>
 
@@ -511,9 +553,27 @@ def admin_panel():
                 window.location.reload();
             }}
 
-            function saveLogo() {{
-                const l = document.getElementById('logo_input').value;
-                sendJson('/api/logo', {{ text: l }});
+            async function uploadLogo() {{
+                const fileInput = document.getElementById('logo_file');
+                const file = fileInput.files[0];
+                if (!file) return alert('Zəhmət olmasa qalereyadan OmTv loqo şəklini seçin!');
+                const statusEl = document.getElementById('logo_status');
+                statusEl.style.color = '#38bdf8';
+                statusEl.innerText = 'Loqo yüklənir...';
+
+                const res = await fetch('/api/upload_logo', {{ method: 'POST', body: file }});
+                const data = await res.json();
+                if (data.ok) {{
+                    alert('✅ OmTv loqosu efirə yerləşdirildi!');
+                    window.location.reload();
+                }} else {{
+                    statusEl.style.color = '#f87171';
+                    statusEl.innerText = 'Xəta: ' + data.error;
+                }}
+            }}
+
+            function deleteLogo() {{
+                sendJson('/api/delete_logo', {{}});
             }}
 
             function saveTicker() {{
@@ -728,20 +788,6 @@ def admin_panel():
     </html>
     """
     return html
-
-@app.post("/api/logo")
-def api_logo(data: dict = Body(...)):
-    global CURRENT_LOGO
-    was_empty = (len(CURRENT_LOGO.strip()) == 0)
-    CURRENT_LOGO = str(data.get("text", "")).strip()
-    is_now_empty = (len(CURRENT_LOGO) == 0)
-    save_logo(CURRENT_LOGO)
-    if was_empty != is_now_empty and state["process"]:
-        try:
-            state["process"].terminate()
-        except Exception:
-            pass
-    return {"ok": True}
 
 @app.post("/api/ticker")
 def api_ticker(data: dict = Body(...)):
