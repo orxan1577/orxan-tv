@@ -11,9 +11,11 @@ app = FastAPI()
 
 PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
+LOGO_FILE = "logo.txt"
 GALLERY_TEMP_FILE = "/tmp/gallery_live.mp4"
 
 DEFAULT_TICKER = "ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR! • REKLAM VƏ ƏLAQƏ ÜÇÜN: 050 893 24 36 • "
+DEFAULT_LOGO = "OMTV"
 
 DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ryxzkf.mp4",
@@ -42,29 +44,53 @@ def load_ticker() -> str:
 
 def save_ticker(text: str):
     clean = text.replace("\n", " ").replace("\r", " ").strip()
-    # FFMPEG drawtext textfile fayli deyisende avtomatik oxuyur
     with open(TICKER_FILE, "w", encoding="utf-8") as f:
         if clean:
             f.write(clean + "     •     ")
         else:
             f.write(" ")
 
-# Server acilanda ticker.txt faylini hazirlayiriq
+def load_logo() -> str:
+    if os.path.exists(LOGO_FILE):
+        try:
+            with open(LOGO_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    save_logo(DEFAULT_LOGO)
+    return DEFAULT_LOGO
+
+def save_logo(text: str):
+    clean = text.replace("\n", " ").replace("\r", " ").strip()
+    with open(LOGO_FILE, "w", encoding="utf-8") as f:
+        f.write(clean if clean else " ")
+
 CURRENT_TICKER = load_ticker()
 save_ticker(CURRENT_TICKER)
 
+CURRENT_LOGO = load_logo()
+save_logo(CURRENT_LOGO)
+
 def get_video_filter(width=854, height=480) -> str:
-    """Videonu olcuye salir ve asagisinda 24/7 qacan yazi elave edir"""
-    base = f"scale={width}:{height},format=yuv420p"
-    if not CURRENT_TICKER.strip():
-        return base
-    # Asagida qara lent + sagdan sola axan ag yazi (reload=1 ile canli yenilenir)
-    return (
-        f"{base},"
-        f"drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
-        f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
-        f"y=h-27:x=w-mod(t*90\\,w+tw)"
-    )
+    """Videonu olcuye salir, sag yuxari OMTV loqosu ve asagi qacan yazi elave edir"""
+    filters = [f"scale={width}:{height},format=yuv420p"]
+
+    # 1. Sag yuxari kuncde OMTV loqosu
+    if CURRENT_LOGO.strip():
+        filters.append(
+            f"drawtext=textfile={LOGO_FILE}:reload=1:fontcolor=white:fontsize=24:"
+            f"box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-18:y=16"
+        )
+
+    # 2. Asagida 24/7 qacan yazi
+    if CURRENT_TICKER.strip():
+        filters.append(
+            f"drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
+            f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
+            f"y=h-27:x=w-mod(t*90\\,w+tw)"
+        )
+
+    return ",".join(filters)
 
 def load_videos():
     if os.path.exists(PLAYLIST_FILE):
@@ -363,6 +389,7 @@ def admin_panel():
 
     unique_now = get_unique_viewers()
     safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
+    safe_logo_html = CURRENT_LOGO.replace('"', '&quot;')
 
     html = f"""
     <!DOCTYPE html>
@@ -383,6 +410,7 @@ def admin_panel():
             video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
             #cam_status, #upload_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
             input[type=text], input[type=file], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
+            .btn-logo {{ width: 100%; padding: 13px; background: #06b6d4; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-ticker {{ width: 100%; padding: 13px; background: #eab308; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-start {{ width: 100%; padding: 13px; background: #ef4444; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-stop {{ width: 100%; padding: 13px; background: #64748b; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; display: none; margin-top: 8px; }}
@@ -414,6 +442,14 @@ def admin_panel():
                 <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Cihazlar:</b>
                 <div id="devices_list" style="margin-top: 6px;">Yüklənir...</div>
             </div>
+        </div>
+
+        <!-- SAG YUXARI KANAL LOQOSU -->
+        <div class="card">
+            <h3>🏷 Sağ Yuxarı Kanal Loqosu</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Ekranın sağ yuxarı küncündə görünən loqo yazısı (boş qoyub saxlasanız loqo gizlənər):</p>
+            <input type="text" id="logo_input" value="{safe_logo_html}" placeholder="OMTV">
+            <button type="button" class="btn-logo" onclick="saveLogo()">💾 LOQONU YENİLƏ</button>
         </div>
 
         <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
@@ -473,6 +509,11 @@ def admin_panel():
                     body: JSON.stringify(payload)
                 }});
                 window.location.reload();
+            }}
+
+            function saveLogo() {{
+                const l = document.getElementById('logo_input').value;
+                sendJson('/api/logo', {{ text: l }});
             }}
 
             function saveTicker() {{
@@ -688,6 +729,20 @@ def admin_panel():
     """
     return html
 
+@app.post("/api/logo")
+def api_logo(data: dict = Body(...)):
+    global CURRENT_LOGO
+    was_empty = (len(CURRENT_LOGO.strip()) == 0)
+    CURRENT_LOGO = str(data.get("text", "")).strip()
+    is_now_empty = (len(CURRENT_LOGO) == 0)
+    save_logo(CURRENT_LOGO)
+    if was_empty != is_now_empty and state["process"]:
+        try:
+            state["process"].terminate()
+        except Exception:
+            pass
+    return {"ok": True}
+
 @app.post("/api/ticker")
 def api_ticker(data: dict = Body(...)):
     global CURRENT_TICKER
@@ -695,7 +750,6 @@ def api_ticker(data: dict = Body(...)):
     CURRENT_TICKER = str(data.get("text", "")).strip()
     is_now_empty = (len(CURRENT_TICKER) == 0)
     save_ticker(CURRENT_TICKER)
-    # Eger yazi evvel bos idise ve ya indi tam silindise, filtri yenilemek ucun cari videonu tezelenir
     if was_empty != is_now_empty and state["process"]:
         try:
             state["process"].terminate()
