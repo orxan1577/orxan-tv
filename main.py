@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import asyncio
 import threading
 import subprocess
 from collections import deque
@@ -100,7 +101,8 @@ def play_single_video(url):
     state["process"] = p
     broadcast_chunks(p)
     p.wait()
-    state["process"] = None
+    if state["process"] == p:
+        state["process"] = None
 
 def broadcast_loop():
     idx = 0
@@ -137,6 +139,11 @@ def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
 
+def write_to_ffmpeg(proc, data: bytes):
+    if proc and proc.stdin and proc.poll() is None:
+        proc.stdin.write(data)
+        proc.stdin.flush()
+
 # --- TELEFON KAMERASINDAN CANLI YAYIM WEBSOCKET ---
 @app.websocket("/ws_camera")
 async def camera_websocket(websocket: WebSocket):
@@ -145,16 +152,20 @@ async def camera_websocket(websocket: WebSocket):
     state["mode"] = "🔴 CANLI KAMERA YAYIMI (TELEFON)"
     state["current_url"] = "Telefon Kamerası (Canlı Efir)"
 
-    if state["process"]:
+    old_proc = state["process"]
+    if old_proc:
         try:
-            state["process"].terminate()
+            old_proc.terminate()
         except Exception:
             pass
-    time.sleep(0.3)
+    await asyncio.sleep(0.4)
 
     cam_proc = subprocess.Popen(
         [
             "ffmpeg",
+            "-fflags", "+genpts+discardcorrupt",
+            "-analyzeduration", "500000",
+            "-probesize", "500000",
             "-i", "pipe:0",
             "-c:v", "libx264",
             "-preset", "ultrafast",
@@ -166,6 +177,7 @@ async def camera_websocket(websocket: WebSocket):
             "-maxrate", "1200k",
             "-bufsize", "2400k",
             "-s", "854x480",
+            "-af", "aresample=async=1",
             "-c:a", "aac",
             "-b:a", "128k",
             "-ar", "44100",
@@ -185,10 +197,11 @@ async def camera_websocket(websocket: WebSocket):
 
     try:
         while True:
-            data = await websocket.receive_bytes()
-            if cam_proc.stdin:
-                cam_proc.stdin.write(data)
-                cam_proc.stdin.flush()
+            msg = await websocket.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if "bytes" in msg and msg["bytes"]:
+                await asyncio.to_thread(write_to_ffmpeg, cam_proc, msg["bytes"])
     except (WebSocketDisconnect, Exception):
         pass
     finally:
@@ -198,7 +211,8 @@ async def camera_websocket(websocket: WebSocket):
             cam_proc.terminate()
         except Exception:
             pass
-        state["process"] = None
+        if state["process"] == cam_proc:
+            state["process"] = None
         state["camera_live"] = False
 
 # --- REJISSOR PULTU (/admin) ---
@@ -267,8 +281,8 @@ def admin_panel():
                 <option value="environment">Arxa Kamera (Əsas)</option>
                 <option value="user">Ön Kamera (Selfie)</option>
             </select>
-            <button id="btnStartCam" class="btn-cam-start" onclick="startCameraLive()">🔴 KAMERANI AÇ VƏ CANLI YAYIMLA</button>
-            <button id="btnStopCam" class="btn-cam-stop" onclick="stopCameraLive()">⏹ CANLI YAYIMI BİTİR</button>
+            <button type="button" id="btnStartCam" class="btn-cam-start" onclick="startCameraLive()">🔴 KAMERANI AÇ VƏ CANLI YAYIMLA</button>
+            <button type="button" id="btnStopCam" class="btn-cam-stop" onclick="stopCameraLive()">⏹ CANLI YAYIMI BİTİR</button>
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
@@ -327,12 +341,13 @@ def admin_panel():
             let mediaRecorder = null;
             let localStream = null;
             let ws = null;
+            let pingTimer = null;
 
             async function startCameraLive() {{
                 try {{
                     const facing = document.getElementById('cam_facing').value;
                     localStream = await navigator.mediaDevices.getUserMedia({{
-                        video: {{ facingMode: facing, width: {{ ideal: 854 }}, height: {{ ideal: 480 }} }},
+                        video: {{ facingMode: facing, width: {{ ideal: 640 }}, height: {{ ideal: 480 }} }},
                         audio: true
                     }});
 
@@ -348,13 +363,22 @@ def admin_panel():
                         if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
                             options = {{ mimeType: 'video/webm' }};
                         }}
+                        if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
+                            options = {{}};
+                        }}
                         mediaRecorder = new MediaRecorder(localStream, options);
                         mediaRecorder.ondataavailable = (e) => {{
-                            if (e.data && e.data.size > 0 && ws.readyState === WebSocket.OPEN) {{
+                            if (e.data && e.data.size > 0 && ws && ws.readyState === WebSocket.OPEN) {{
                                 ws.send(e.data);
                             }}
                         }};
                         mediaRecorder.start(500);
+
+                        pingTimer = setInterval(() => {{
+                            if (ws && ws.readyState === WebSocket.OPEN) {{
+                                ws.send("ping");
+                            }}
+                        }}, 10000);
 
                         document.getElementById('btnStartCam').style.display = 'none';
                         document.getElementById('btnStopCam').style.display = 'block';
@@ -369,6 +393,10 @@ def admin_panel():
             }}
 
             function stopCameraLive() {{
+                if (pingTimer) {{
+                    clearInterval(pingTimer);
+                    pingTimer = null;
+                }}
                 if (mediaRecorder && mediaRecorder.state !== 'inactive') {{
                     mediaRecorder.stop();
                 }}
@@ -377,6 +405,7 @@ def admin_panel():
                 }}
                 if (ws) {{
                     ws.close();
+                    ws = null;
                 }}
                 document.getElementById('preview').style.display = 'none';
                 document.getElementById('btnStartCam').style.display = 'block';
