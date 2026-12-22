@@ -3,18 +3,26 @@ import json
 import time
 import threading
 import subprocess
+from datetime import datetime, timezone, timedelta
 from collections import deque
 from fastapi import FastAPI, Body, Request
-from fastapi.responses import StreamingResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, Response
 
 app = FastAPI()
 
 PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
 LOGO_IMAGE_FILE = "channel_logo.png"
+EPG_FILE = "epg.json"
 GALLERY_TEMP_FILE = "/tmp/gallery_live.mp4"
 
 DEFAULT_TICKER = "ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR! • REKLAM VƏ ƏLAQƏ ÜÇÜN: 050 893 24 36 • "
+
+DEFAULT_EPG = {
+    "title": "ORXAN TV — Canlı Yayım",
+    "desc": "24/7 fasiləsiz musiqi, meyxana, maraqlı videolar və canlı efir. Reklam və əlaqə: 050 893 24 36",
+    "auto_video": True
+}
 
 DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ryxzkf.mp4",
@@ -30,6 +38,28 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ynx5ww.mp4",
     "https://files.catbox.moe/ii55o1.mp4",
 ]
+
+def load_epg() -> dict:
+    if os.path.exists(EPG_FILE):
+        try:
+            with open(EPG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        "title": data.get("title", DEFAULT_EPG["title"]),
+                        "desc": data.get("desc", DEFAULT_EPG["desc"]),
+                        "auto_video": bool(data.get("auto_video", True))
+                    }
+        except Exception:
+            pass
+    save_epg(DEFAULT_EPG)
+    return dict(DEFAULT_EPG)
+
+def save_epg(epg_data: dict):
+    with open(EPG_FILE, "w", encoding="utf-8") as f:
+        json.dump(epg_data, f, ensure_ascii=False, indent=2)
+
+CURRENT_EPG = load_epg()
 
 def load_ticker() -> str:
     if os.path.exists(TICKER_FILE):
@@ -56,7 +86,6 @@ def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
 def build_ffmpeg_video_args(width=854, height=480):
-    """Hem sekil loqonu tam sag yuxari kunce yerlesdirir, hem de asagi qacan yazini elave edir"""
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
 
@@ -70,7 +99,6 @@ def build_ffmpeg_video_args(width=854, height=480):
             )
         v_chain += "[bg];"
 
-        # Saquli ekran goruntusunun yuxari-asagi bos qara hissesini kesib (crop) tam sag yuxari kunce qoyur
         logo_chain = (
             "[1:v]crop=in_w:min(in_h\\,in_w*0.52),scale=135:-1,format=rgba,"
             "colorkey=black:0.18:0.12[lg];"
@@ -127,6 +155,16 @@ state = {
     "process": None,
     "cam_process": None
 }
+
+def xml_escape(text: str) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
 
 def parse_device_info(user_agent: str) -> str:
     ua = (user_agent or "").lower()
@@ -271,6 +309,48 @@ def broadcast_loop():
 def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
+
+# --- EPG (XMLTV) YAYIM MELUMATI ENDPOINTI ---
+@app.get("/epg.xml")
+def get_epg_xml():
+    az_tz = timezone(timedelta(hours=4))
+    now = datetime.now(az_tz)
+    hour_start = now.replace(minute=0, second=0, microsecond=0)
+
+    title_text = CURRENT_EPG.get("title", "ORXAN TV — Canlı Yayım")
+    desc_text = CURRENT_EPG.get("desc", "")
+
+    if state["camera_live"]:
+        title_text = f"🔴 CANLI YAYIM: {title_text}"
+        desc_text = f"Hazırda telefon kamerasından canlı efir gedir. {desc_text}"
+    elif CURRENT_EPG.get("auto_video", True) and state["current_url"]:
+        cur_name = state["current_url"].split("/")[-1] if "/" in state["current_url"] else state["current_url"]
+        desc_text = f"{desc_text} | Efirdə: {cur_name} ({state['mode']})"
+
+    safe_title = xml_escape(title_text)
+    safe_desc = xml_escape(desc_text)
+
+    # 24 saatliq proqram cedveli yaradiriq ki, pleyerde "No data" hec vaxt gorunmesin
+    programmes_xml = ""
+    for h in range(-2, 24):
+        p_start = hour_start + timedelta(hours=h)
+        p_stop = p_start + timedelta(hours=1)
+        start_str = p_start.strftime("%Y%m%d%H%M%S %z")
+        stop_str = p_stop.strftime("%Y%m%d%H%M%S %z")
+        programmes_xml += f"""  <programme start="{start_str}" stop="{stop_str}" channel="orxantv">
+    <title lang="az">{safe_title}</title>
+    <desc lang="az">{safe_desc}</desc>
+  </programme>\n"""
+
+    xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="ORXAN TV EPG">
+  <channel id="orxantv">
+    <display-name lang="az">ORXAN TV</display-name>
+    <display-name lang="az">OmTv</display-name>
+  </channel>
+{programmes_xml}</tv>"""
+
+    return Response(content=xml_content, media_type="application/xml; charset=utf-8")
 
 # --- LOQO SEKLI YUKLEME VE SILME API ---
 @app.post("/api/upload_logo")
@@ -425,6 +505,9 @@ def admin_panel():
 
     unique_now = get_unique_viewers()
     safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
+    safe_epg_title = CURRENT_EPG.get("title", "").replace('"', '&quot;')
+    safe_epg_desc = CURRENT_EPG.get("desc", "").replace("<", "&lt;").replace(">", "&gt;")
+    auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir (şəkil yükləyə bilərsiniz)"
 
     html = f"""
@@ -445,7 +528,8 @@ def admin_panel():
             .device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
             video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
             #cam_status, #upload_status, #logo_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
-            input[type=text], input[type=file], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
+            input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; font-family: Arial, sans-serif; }}
+            .btn-epg {{ width: 100%; padding: 13px; background: #10b981; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-logo {{ width: 100%; padding: 13px; background: #06b6d4; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-logo-del {{ width: 100%; padding: 10px; background: #475569; color: white; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
             .btn-ticker {{ width: 100%; padding: 13px; background: #eab308; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
@@ -479,6 +563,19 @@ def admin_panel():
                 <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Cihazlar:</b>
                 <div id="devices_list" style="margin-top: 6px;">Yüklənir...</div>
             </div>
+        </div>
+
+        <!-- EPG / YAYIM HAQQINDA MELUMAT -->
+        <div class="card">
+            <h3>📅 Veriliş Haqqında Məlumat (EPG)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">IPTV pleyerdə videonun altında ("No data / EPG not available" yerində) görünən veriliş adı və açıqlaması:</p>
+            <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı (Məs: ORXAN TV — Musiqi Saatı)">
+            <textarea id="epg_desc" rows="3" placeholder="Yayım və video haqqında ətraflı məlumat...">{safe_epg_desc}</textarea>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:10px; cursor:pointer;">
+                <input type="checkbox" id="epg_auto_video" {auto_chk} style="width:auto; margin:0;">
+                Cari videonun adını da avtomatik açıqlamaya əlavə et
+            </label>
+            <button type="button" class="btn-epg" onclick="saveEpg()">💾 YAYIM MƏLUMATINI YENİLƏ</button>
         </div>
 
         <!-- SAG YUXARI KANAL LOQOSU (SEKIL) -->
@@ -548,6 +645,13 @@ def admin_panel():
                     body: JSON.stringify(payload)
                 }});
                 window.location.reload();
+            }}
+
+            function saveEpg() {{
+                const title = document.getElementById('epg_title').value;
+                const desc = document.getElementById('epg_desc').value;
+                const auto_video = document.getElementById('epg_auto_video').checked;
+                sendJson('/api/epg', {{ title: title, desc: desc, auto_video: auto_video }});
             }}
 
             async function uploadLogo() {{
@@ -783,6 +887,17 @@ def admin_panel():
     </html>
     """
     return html
+
+@app.post("/api/epg")
+def api_epg(data: dict = Body(...)):
+    global CURRENT_EPG
+    CURRENT_EPG = {
+        "title": str(data.get("title", "")).strip() or "ORXAN TV — Canlı Yayım",
+        "desc": str(data.get("desc", "")).strip(),
+        "auto_video": bool(data.get("auto_video", True))
+    }
+    save_epg(CURRENT_EPG)
+    return {"ok": True}
 
 @app.post("/api/ticker")
 def api_ticker(data: dict = Body(...)):
