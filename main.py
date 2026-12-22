@@ -39,6 +39,34 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ii55o1.mp4",
 ]
 
+def is_youtube_url(url: str) -> bool:
+    u = (url or "").lower()
+    return ("youtube.com/" in u) or ("youtu.be/" in u)
+
+def resolve_stream_url(url: str) -> str:
+    """YouTube linkidirsə yt-dlp ilə real video axını linkini çıxarır"""
+    if not is_youtube_url(url):
+        return url
+    try:
+        res = subprocess.run(
+            [
+                "yt-dlp",
+                "-f", "best[height<=480][ext=mp4]/best[height<=480]/best",
+                "--no-playlist",
+                "-g",
+                url
+            ],
+            capture_output=True,
+            text=True,
+            timeout=25
+        )
+        lines = [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("http")]
+        if lines:
+            return lines[0]
+    except Exception:
+        pass
+    return ""
+
 def load_epg() -> dict:
     if os.path.exists(EPG_FILE):
         try:
@@ -222,13 +250,20 @@ def broadcast_chunks(p):
 
 def play_single_video(url, display_label=None):
     state["current_url"] = display_label if display_label else url
+
+    real_url = resolve_stream_url(url)
+    if not real_url:
+        state["current_url"] = f"⚠️ Açılmadı: {url}"
+        time.sleep(2)
+        return
+
     extra_inputs, filter_args = build_ffmpeg_video_args(854, 480)
 
     cmd = ["ffmpeg"]
-    if str(url).startswith("http"):
-        cmd.extend(["-user_agent", UA])
+    if str(real_url).startswith("http"):
+        cmd.extend(["-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
 
-    cmd.extend(["-re", "-i", url])
+    cmd.extend(["-re", "-i", real_url])
     cmd.extend(extra_inputs)
     cmd.extend(filter_args)
     cmd.extend([
@@ -330,7 +365,6 @@ def get_epg_xml():
     safe_title = xml_escape(title_text)
     safe_desc = xml_escape(desc_text)
 
-    # 24 saatliq proqram cedveli yaradiriq ki, pleyerde "No data" hec vaxt gorunmesin
     programmes_xml = ""
     for h in range(-2, 24):
         p_start = hour_start + timedelta(hours=h)
@@ -487,10 +521,11 @@ def admin_panel():
     playlist_rows = ""
     for i, v in enumerate(VIDEOS):
         short_name = v.split("/")[-1] if "/" in v else v
+        badge = "▶️ YT " if is_youtube_url(v) else ""
         playlist_rows += f"""
         <div class="list-item">
             <div class="list-info">
-                <b>{i + 1}. {short_name}</b>
+                <b>{i + 1}. {badge}{short_name}</b>
                 <div class="list-url">{v}</div>
             </div>
             <div class="list-actions">
@@ -565,10 +600,19 @@ def admin_panel():
             </div>
         </div>
 
+        <!-- LINK YAYIMLAMA (YOUTUBE VE YA MP4) -->
+        <div class="card">
+            <h3>▶️ YouTube və ya Video Linki Yayımla (1 Dəfəlik)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">YouTube video, YouTube Canlı Yayım və ya birbaşa .mp4 linki yapışdırın:</p>
+            <input type="text" id="custom_url" placeholder="https://www.youtube.com/watch?v=... və ya https://youtu.be/...">
+            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER</button>
+            <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
+        </div>
+
         <!-- EPG / YAYIM HAQQINDA MELUMAT -->
         <div class="card">
             <h3>📅 Veriliş Haqqında Məlumat (EPG)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">IPTV pleyerdə videonun altında ("No data / EPG not available" yerində) görünən veriliş adı və açıqlaması:</p>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">IPTV pleyerdə videonun altında görünən veriliş adı və açıqlaması:</p>
             <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı (Məs: ORXAN TV — Musiqi Saatı)">
             <textarea id="epg_desc" rows="3" placeholder="Yayım və video haqqında ətraflı məlumat...">{safe_epg_desc}</textarea>
             <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:10px; cursor:pointer;">
@@ -591,7 +635,7 @@ def admin_panel():
         <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
         <div class="card">
             <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Videodan asılı olmayaraq ekranın altında dayanmadan axır (boş qoyub saxlasanız yazı gizlənər):</p>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Videodan asılı olmayaraq ekranın altında dayanmadan axır:</p>
             <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: OmTv CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
             <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
         </div>
@@ -619,18 +663,10 @@ def admin_panel():
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
-        <!-- LINK YAYIMLAMA -->
-        <div class="card">
-            <h3>⚡ Təcili Video Linki Yayımla (1 Dəfəlik)</h3>
-            <input type="text" id="custom_url" placeholder="https://files.catbox.moe/xxxxxx.mp4">
-            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 LİNKİ EFİRƏ VER</button>
-            <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
-        </div>
-
         <!-- 24/7 SIYAHI IDAREETMESI -->
         <div class="card">
-            <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et</h3>
-            <input type="text" id="new_video_url" placeholder="https://files.catbox.moe/yeni_video.mp4">
+            <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et (YouTube / MP4)</h3>
+            <input type="text" id="new_video_url" placeholder="https://youtu.be/... və ya https://files.catbox.moe/...">
             <button type="button" class="btn-add" onclick="addVideo()">➕ SİYAHIYA ƏLAVƏ ET</button>
 
             <h3 style="margin-top: 18px;">📋 24/7 Efir Siyahısı ({len(VIDEOS)} video)</h3>
