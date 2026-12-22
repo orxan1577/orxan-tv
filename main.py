@@ -1,6 +1,8 @@
 import os
 import json
 import time
+import glob
+import shutil
 import threading
 import subprocess
 from datetime import datetime, timezone, timedelta
@@ -14,7 +16,10 @@ PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
 LOGO_IMAGE_FILE = "channel_logo.png"
 EPG_FILE = "epg.json"
-GALLERY_TEMP_FILE = "/tmp/gallery_live.mp4"
+COOKIES_FILE = "yt_cookies.txt"
+GALLERY_QUEUE_DIR = "/tmp/gallery_queue"
+
+os.makedirs(GALLERY_QUEUE_DIR, exist_ok=True)
 
 DEFAULT_TICKER = "ORXAN TV CANLI YAYIM — XOŞ İZLƏMƏLƏR! • REKLAM VƏ ƏLAQƏ ÜÇÜN: 050 893 24 36 • "
 
@@ -39,33 +44,56 @@ DEFAULT_VIDEOS = [
     "https://files.catbox.moe/ii55o1.mp4",
 ]
 
+def get_gallery_queue():
+    """Yuklenmis ve novbede gozleyen qalereya videolarini sirayla qaytarir"""
+    files = sorted(glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*.mp4")))
+    return [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
+
+def clear_gallery_queue():
+    for f in glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*")):
+        try:
+            os.remove(f)
+        except Exception:
+            pass
+
 def is_youtube_url(url: str) -> bool:
     u = (url or "").lower()
     return ("youtube.com/" in u) or ("youtu.be/" in u)
 
-def resolve_stream_url(url: str) -> str:
-    """YouTube linkidirsə yt-dlp ilə real video axını linkini çıxarır"""
+def has_yt_cookies() -> bool:
+    return os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 10
+
+def resolve_stream_urls(url: str):
     if not is_youtube_url(url):
-        return url
+        return [url], ""
+
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "-f", "best[height<=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+        "-g"
+    ]
+
+    if has_yt_cookies():
+        cmd.extend(["--cookies", COOKIES_FILE])
+    else:
+        cmd.extend(["--extractor-args", "youtube:player_client=android,ios,web"])
+
+    cmd.append(url)
+
     try:
-        res = subprocess.run(
-            [
-                "yt-dlp",
-                "-f", "best[height<=480][ext=mp4]/best[height<=480]/best",
-                "--no-playlist",
-                "-g",
-                url
-            ],
-            capture_output=True,
-            text=True,
-            timeout=25
-        )
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         lines = [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("http")]
         if lines:
-            return lines[0]
-    except Exception:
-        pass
-    return ""
+            return lines[:2], ""
+        err_msg = (res.stderr or "").strip().splitlines()
+        short_err = err_msg[-1] if err_msg else "Link çıxarılmadı"
+        if "Sign in to confirm" in res.stderr or "bot" in res.stderr.lower():
+            short_err = "YouTube bot bloku! Paneldən Cookies əlavə edin."
+        return [], short_err
+    except Exception as e:
+        return [], str(e)
 
 def load_epg() -> dict:
     if os.path.exists(EPG_FILE):
@@ -113,9 +141,10 @@ save_ticker(CURRENT_TICKER)
 def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
-def build_ffmpeg_video_args(width=854, height=480):
+def build_ffmpeg_video_args(width=854, height=480, audio_input_index=0):
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
+    logo_idx = audio_input_index + 1
 
     if use_logo:
         v_chain = f"[0:v]scale={width}:{height},format=yuv420p"
@@ -128,13 +157,13 @@ def build_ffmpeg_video_args(width=854, height=480):
         v_chain += "[bg];"
 
         logo_chain = (
-            "[1:v]crop=in_w:min(in_h\\,in_w*0.52),scale=135:-1,format=rgba,"
+            f"[{logo_idx}:v]crop=in_w:min(in_h\\,in_w*0.52),scale=135:-1,format=rgba,"
             "colorkey=black:0.18:0.12[lg];"
             "[bg][lg]overlay=W-w-8:6[outv]"
         )
         return (
             ["-i", LOGO_IMAGE_FILE],
-            ["-filter_complex", v_chain + logo_chain, "-map", "[outv]", "-map", "0:a?"]
+            ["-filter_complex", v_chain + logo_chain, "-map", "[outv]", "-map", f"{audio_input_index}:a?"]
         )
 
     filters = [
@@ -147,7 +176,10 @@ def build_ffmpeg_video_args(width=854, height=480):
             f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
             f"y=h-27:x=w-mod(t*90\\,w+tw)"
         )
-    return ([], ["-vf", ",".join(filters)])
+    if audio_input_index == 0:
+        return ([], ["-vf", ",".join(filters)])
+    else:
+        return ([], ["-vf", ",".join(filters), "-map", "0:v", "-map", f"{audio_input_index}:a?"])
 
 def load_videos():
     if os.path.exists(PLAYLIST_FILE):
@@ -172,12 +204,14 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
 clients = []
 lock = threading.Lock()
 cam_lock = threading.Lock()
+gallery_lock = threading.Lock()
 
 state = {
     "mode": "AVTOMATIK 24/7 EFIR",
     "current_url": "",
     "override_url": None,
     "override_label": None,
+    "playing_gallery": False,
     "camera_live": False,
     "cam_last_ping": 0.0,
     "process": None,
@@ -251,19 +285,21 @@ def broadcast_chunks(p):
 def play_single_video(url, display_label=None):
     state["current_url"] = display_label if display_label else url
 
-    real_url = resolve_stream_url(url)
-    if not real_url:
-        state["current_url"] = f"⚠️ Açılmadı: {url}"
-        time.sleep(2)
+    stream_urls, err = resolve_stream_urls(url)
+    if not stream_urls:
+        state["current_url"] = f"⚠️ Açılmadı ({err}): {url}"
+        time.sleep(3)
         return
 
-    extra_inputs, filter_args = build_ffmpeg_video_args(854, 480)
+    audio_idx = 1 if len(stream_urls) > 1 else 0
+    extra_inputs, filter_args = build_ffmpeg_video_args(854, 480, audio_input_index=audio_idx)
 
     cmd = ["ffmpeg"]
-    if str(real_url).startswith("http"):
-        cmd.extend(["-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+    for s_url in stream_urls:
+        if str(s_url).startswith("http"):
+            cmd.extend(["-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+        cmd.extend(["-re", "-i", s_url])
 
-    cmd.extend(["-re", "-i", real_url])
     cmd.extend(extra_inputs)
     cmd.extend(filter_args)
     cmd.extend([
@@ -308,6 +344,7 @@ def stop_camera_internal():
 def broadcast_loop():
     idx = 0
     while True:
+        # 1. Telefon kamerasi aktivdirse
         if state["camera_live"]:
             if time.time() - state["cam_last_ping"] > 15:
                 stop_camera_internal()
@@ -315,6 +352,25 @@ def broadcast_loop():
                 time.sleep(0.2)
                 continue
 
+        # 2. Qalereya novbesinde video varsa, hamisini ard-arda sona qeder yayimlayir
+        q_files = get_gallery_queue()
+        if q_files:
+            next_file = q_files[0]
+            remaining = len(q_files)
+            orig_name = os.path.basename(next_file).split("_", 1)[-1]
+            state["playing_gallery"] = True
+            state["mode"] = f"📱 QALEREYA YAYIMI (Növbədə {remaining} video qalıb)"
+            play_single_video(next_file, f"📱 Qalereya Videosu: {orig_name}")
+            state["playing_gallery"] = False
+            # Video sona catandan sonra silirik ki, novbedeki videoya kecsin
+            try:
+                if os.path.exists(next_file):
+                    os.remove(next_file)
+            except Exception:
+                pass
+            continue
+
+        # 3. Tecili 1 defelik link verilibse
         if state["override_url"]:
             special_url = state["override_url"]
             special_label = state["override_label"]
@@ -324,6 +380,7 @@ def broadcast_loop():
             play_single_video(special_url, special_label)
             continue
 
+        # 4. 24/7 Avtomatik Siyahi
         if not VIDEOS:
             state["mode"] = "SIYAHI BOSDUR (LINK ELAVE EDIN)"
             state["current_url"] = "-"
@@ -337,7 +394,7 @@ def broadcast_loop():
         url = VIDEOS[idx]
         play_single_video(url)
 
-        if not state["override_url"] and not state["camera_live"] and VIDEOS:
+        if not state["override_url"] and not state["camera_live"] and not get_gallery_queue() and VIDEOS:
             idx = (idx + 1) % len(VIDEOS)
 
 @app.on_event("startup")
@@ -419,26 +476,40 @@ def api_delete_logo():
             pass
     return {"ok": True}
 
-# --- QALEREYADAN VIDEO YUKLEME VE YAYIMLAMA API ---
+# --- QALEREYADAN BIR NECE VIDEO YUKLEME VE NOVBEYE SALMA API ---
 @app.post("/api/upload_play")
 async def api_upload_play(request: Request):
     try:
-        with open(GALLERY_TEMP_FILE, "wb") as f:
+        raw_name = request.headers.get("x-file-name", "video.mp4")
+        safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-") or "video.mp4"
+        if not safe_name.lower().endswith(".mp4"):
+            safe_name += ".mp4"
+
+        ts = int(time.time() * 1000)
+        temp_part = os.path.join(GALLERY_QUEUE_DIR, f"{ts}_{safe_name}.part")
+        final_path = os.path.join(GALLERY_QUEUE_DIR, f"{ts}_{safe_name}")
+
+        with open(temp_part, "wb") as f:
             async for chunk in request.stream():
                 if chunk:
                     f.write(chunk)
 
-        if os.path.exists(GALLERY_TEMP_FILE) and os.path.getsize(GALLERY_TEMP_FILE) > 0:
+        if os.path.exists(temp_part) and os.path.getsize(temp_part) > 0:
+            # Tam yuklenib bitenden sonra .mp4 adina ceviririk ki, yarimciq baslamasin
+            os.replace(temp_part, final_path)
             stop_camera_internal()
-            state["override_url"] = GALLERY_TEMP_FILE
-            state["override_label"] = "📱 Telefon Qalereyasından Seçilən Video"
-            if state["process"]:
+            # Eger hazirda 24/7 siyahi gedirse dərhal dayandirib qalereyaya kecirik;
+            # yox eger artiq qalereya videosu gedirse onu kesmirik, novbeye dusur!
+            if not state["playing_gallery"] and state["process"]:
                 try:
                     state["process"].terminate()
                 except Exception:
                     pass
-            return {"ok": True}
-        return {"ok": False, "error": "Fayl boşdur"}
+            return {"ok": True, "queue_count": len(get_gallery_queue())}
+        else:
+            if os.path.exists(temp_part):
+                os.remove(temp_part)
+            return {"ok": False, "error": "Fayl boşdur"}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -458,7 +529,7 @@ def api_cam_start():
             pass
     time.sleep(0.3)
 
-    extra_inputs, filter_args = build_ffmpeg_video_args(640, 480)
+    extra_inputs, filter_args = build_ffmpeg_video_args(640, 480, audio_input_index=0)
     cmd = [
         "ffmpeg",
         "-fflags", "+genpts+discardcorrupt",
@@ -543,7 +614,9 @@ def admin_panel():
     safe_epg_title = CURRENT_EPG.get("title", "").replace('"', '&quot;')
     safe_epg_desc = CURRENT_EPG.get("desc", "").replace("<", "&lt;").replace(">", "&gt;")
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
-    logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir (şəkil yükləyə bilərsiniz)"
+    logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
+    cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib (YouTube bloklasa əlavə edin)"
+    q_count = len(get_gallery_queue())
 
     html = f"""
     <!DOCTYPE html>
@@ -600,20 +673,38 @@ def admin_panel():
             </div>
         </div>
 
+        <!-- QALEREYADAN 10-A QEDER VIDEO SECIB ARD-ARDA YAYIMLAMA -->
+        <div class="card">
+            <h3>📱 Telefonun Qalereyasından Video Yayımla (1–10 Video)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Eyni anda <b>10 dənəyə qədər</b> video seçin. Yüklənəndən sonra paneldən çıxsanız belə hamısı <b>ard-arda sona qədər</b> yayımlanacaq və bitəndə avtomatik 24/7 siyahıya qayıdacaq:</p>
+            <p style="font-size: 12px; color: #c084fc; font-weight: bold;">📦 Hazırda növbədə gözləyən qalereya videosu: <span id="q_count">{q_count}</span> ədəd</p>
+            <input type="file" id="gallery_file" accept="video/*" multiple>
+            <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ ARD-ARDA EFİRƏ VER</button>
+            <button type="button" class="btn-auto" onclick="backAuto()">⏹ Qalereya Növbəsini Ləğv Et və 24/7-yə Qayıt</button>
+            <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
+            <div id="upload_status"></div>
+        </div>
+
         <!-- LINK YAYIMLAMA (YOUTUBE VE YA MP4) -->
         <div class="card">
             <h3>▶️ YouTube və ya Video Linki Yayımla (1 Dəfəlik)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">YouTube video, YouTube Canlı Yayım və ya birbaşa .mp4 linki yapışdırın:</p>
             <input type="text" id="custom_url" placeholder="https://www.youtube.com/watch?v=... və ya https://youtu.be/...">
             <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER</button>
             <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
 
+        <!-- YOUTUBE COOKIES -->
+        <div class="card">
+            <h3>🍪 YouTube Cookies (Bot Blokunu Keçmək)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{cookie_badge}:</p>
+            <textarea id="yt_cookies_text" rows="3" placeholder="# Netscape HTTP Cookie File..."></textarea>
+            <button type="button" class="btn-epg" onclick="saveCookies()">💾 YOUTUBE COOKIES SAXLA</button>
+        </div>
+
         <!-- EPG / YAYIM HAQQINDA MELUMAT -->
         <div class="card">
             <h3>📅 Veriliş Haqqında Məlumat (EPG)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">IPTV pleyerdə videonun altında görünən veriliş adı və açıqlaması:</p>
-            <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı (Məs: ORXAN TV — Musiqi Saatı)">
+            <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı">
             <textarea id="epg_desc" rows="3" placeholder="Yayım və video haqqında ətraflı məlumat...">{safe_epg_desc}</textarea>
             <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:10px; cursor:pointer;">
                 <input type="checkbox" id="epg_auto_video" {auto_chk} style="width:auto; margin:0;">
@@ -625,7 +716,7 @@ def admin_panel():
         <!-- SAG YUXARI KANAL LOQOSU (SEKIL) -->
         <div class="card">
             <h3>🖼️ Sağ Yuxarı Kanal Loqosu (OmTv Şəkli)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge} — Qara fonu avtomatik silinib tam sağ yuxarı küncə yerləşdirilir:</p>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge}:</p>
             <input type="file" id="logo_file" accept="image/*">
             <button type="button" class="btn-logo" onclick="uploadLogo()">📤 LOQO ŞƏKLİNİ YÜKLƏ VƏ EFİRƏ VER</button>
             <button type="button" class="btn-logo-del" onclick="deleteLogo()">🗑 Şəkil Loqonu Sil (Yazıya Qayıt)</button>
@@ -635,19 +726,8 @@ def admin_panel():
         <!-- 24/7 ASAGIDA QACAN YAZI (TICKER) -->
         <div class="card">
             <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Videodan asılı olmayaraq ekranın altında dayanmadan axır:</p>
             <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: OmTv CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
             <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
-        </div>
-
-        <!-- QALEREYADAN VIDEO SECIB YAYIMLAMA -->
-        <div class="card">
-            <h3>📱 Telefonun Qalereyasından Video Yayımla</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Qalereyadan video seçin, yüklənən kimi dərhal canlı efirə veriləcək:</p>
-            <input type="file" id="gallery_file" accept="video/*">
-            <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ İNDİ EFİRƏ VER</button>
-            <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
-            <div id="upload_status"></div>
         </div>
 
         <!-- TELEFON KAMERASI ILƏ CANLI YAYIM -->
@@ -681,6 +761,11 @@ def admin_panel():
                     body: JSON.stringify(payload)
                 }});
                 window.location.reload();
+            }}
+
+            function saveCookies() {{
+                const c = document.getElementById('yt_cookies_text').value;
+                sendJson('/api/cookies', {{ cookies: c }});
             }}
 
             function saveEpg() {{
@@ -744,10 +829,43 @@ def admin_panel():
                 }}
             }}
 
-            function uploadAndPlayGallery() {{
+            function uploadSingleFile(file, idx, total, statusEl, progBar) {{
+                return new Promise((resolve, reject) => {{
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', '/api/upload_play', true);
+                    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+
+                    xhr.upload.onprogress = function(e) {{
+                        if (e.lengthComputable) {{
+                            const pct = Math.round((e.loaded / e.total) * 100);
+                            progBar.style.width = pct + '%';
+                            statusEl.innerText = `Video ${{idx + 1}}/${{total}} yüklənir: ${{pct}}%`;
+                        }}
+                    }};
+
+                    xhr.onload = function() {{
+                        try {{
+                            const res = JSON.parse(xhr.responseText);
+                            if (res.ok) resolve(res);
+                            else reject(res.error || 'Yüklənmədi');
+                        }} catch (err) {{
+                            reject('Server xətası (fayl çox böyük ola bilər)');
+                        }}
+                    }};
+
+                    xhr.onerror = function() {{
+                        reject('İnternet bağlantısı xətası');
+                    }};
+
+                    xhr.send(file);
+                }});
+            }}
+
+            async function uploadAndPlayGallery() {{
                 const fileInput = document.getElementById('gallery_file');
-                const file = fileInput.files[0];
-                if (!file) return alert('Zəhmət olmasa əvvəlcə qalereyadan video seçin!');
+                const files = Array.from(fileInput.files || []);
+                if (files.length === 0) return alert('Zəhmət olmasa əvvəlcə qalereyadan video seçin!');
+                if (files.length > 10) return alert('Bir dəfəyə maksimum 10 video seçə bilərsiniz!');
 
                 const statusEl = document.getElementById('upload_status');
                 const progWrap = document.getElementById('progWrap');
@@ -756,47 +874,28 @@ def admin_panel():
 
                 btn.disabled = true;
                 progWrap.style.display = 'block';
-                progBar.style.width = '0%';
                 statusEl.style.color = '#38bdf8';
-                statusEl.innerText = 'Video serverə yüklənir: 0%';
 
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', '/api/upload_play', true);
-
-                xhr.upload.onprogress = function(e) {{
-                    if (e.lengthComputable) {{
-                        const pct = Math.round((e.loaded / e.total) * 100);
-                        progBar.style.width = pct + '%';
-                        statusEl.innerText = 'Video serverə yüklənir: ' + pct + '%';
-                    }}
-                }};
-
-                xhr.onload = function() {{
-                    btn.disabled = false;
+                let uploadedOk = 0;
+                for (let i = 0; i < files.length; i++) {{
+                    progBar.style.width = '0%';
                     try {{
-                        const res = JSON.parse(xhr.responseText);
-                        if (res.ok) {{
-                            statusEl.style.color = '#4ade80';
-                            statusEl.innerText = '✅ Yükləndi! Video dərhal efirə verildi!';
-                            fileInput.value = '';
-                            updateStats();
-                        }} else {{
-                            statusEl.style.color = '#f87171';
-                            statusEl.innerText = 'Xəta: ' + (res.error || 'Yüklənmədi');
-                        }}
+                        await uploadSingleFile(files[i], i, files.length, statusEl, progBar);
+                        uploadedOk++;
+                        updateStats();
                     }} catch (err) {{
                         statusEl.style.color = '#f87171';
-                        statusEl.innerText = 'Server cavab vermədi (fayl çox böyük ola bilər).';
+                        statusEl.innerText = `Xəta (${{i + 1}}-ci video): ${{err}}`;
+                        btn.disabled = false;
+                        return;
                     }}
-                }};
+                }}
 
-                xhr.onerror = function() {{
-                    btn.disabled = false;
-                    statusEl.style.color = '#f87171';
-                    statusEl.innerText = 'İnternet bağlantısı xətası!';
-                }};
-
-                xhr.send(file);
+                btn.disabled = false;
+                fileInput.value = '';
+                statusEl.style.color = '#4ade80';
+                statusEl.innerText = `✅ ${{uploadedOk}} video yükləndi! Paneldən çıxsanız da hamısı ard-arda sona qədər yayımlanacaq!`;
+                updateStats();
             }}
 
             let mediaRecorder = null;
@@ -901,6 +1000,9 @@ def admin_panel():
                     document.getElementById('viewer_count').innerText = data.izleyici_sayi;
                     document.getElementById('efir_mode').innerText = data.rejim;
                     document.getElementById('cur_url').innerText = data.hazirda_gedir;
+                    if (document.getElementById('q_count')) {{
+                        document.getElementById('q_count').innerText = data.qalereya_novbe || 0;
+                    }}
 
                     const devBox = document.getElementById('devices_list');
                     if (!data.cihazlar || data.cihazlar.length === 0) {{
@@ -923,6 +1025,16 @@ def admin_panel():
     </html>
     """
     return html
+
+@app.post("/api/cookies")
+def api_cookies(data: dict = Body(...)):
+    c_text = str(data.get("cookies", "")).strip()
+    if c_text:
+        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+            f.write(c_text + "\n")
+    elif os.path.exists(COOKIES_FILE):
+        os.remove(COOKIES_FILE)
+    return {"ok": True}
 
 @app.post("/api/epg")
 def api_epg(data: dict = Body(...)):
@@ -987,6 +1099,7 @@ def api_play(data: dict = Body(...)):
 @app.post("/api/auto")
 def api_auto():
     stop_camera_internal()
+    clear_gallery_queue()
     state["override_url"] = None
     state["override_label"] = None
     if state["process"]:
@@ -1003,6 +1116,7 @@ def stats():
         "status": "ORXAN TV CANLI",
         "izleyici_sayi": len(unique_viewers),
         "cihazlar": unique_viewers,
+        "qalereya_novbe": len(get_gallery_queue()),
         "rejim": state["mode"],
         "hazirda_gedir": state["current_url"]
     }
