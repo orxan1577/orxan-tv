@@ -56,13 +56,11 @@ def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
 def build_ffmpeg_video_args(width=854, height=480):
-    """Hem sekil loqonu (qara fonunu silerek), hem de asagi qacan yazini videoya birlesdirir"""
+    """Hem sekil loqonu tam sag yuxari kunce yerlesdirir, hem de asagi qacan yazini elave edir"""
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
 
-    # Eger sekil loqo yuklenibse filter_complex isledirik
     if use_logo:
-        # 1. Videonu olcuye salir ve varsa asagi qacan yazini elave edir
         v_chain = f"[0:v]scale={width}:{height},format=yuv420p"
         if use_ticker:
             v_chain += (
@@ -72,21 +70,20 @@ def build_ffmpeg_video_args(width=854, height=480):
             )
         v_chain += "[bg];"
 
-        # 2. Loqo seklinin olcusunu 125px edir ve qara fonunu seffaf (colorkey) edir
+        # Saquli ekran goruntusunun yuxari-asagi bos qara hissesini kesib (crop) tam sag yuxari kunce qoyur
         logo_chain = (
-            "[1:v]scale=125:-1,format=rgba,"
+            "[1:v]crop=in_w:min(in_h\\,in_w*0.52),scale=135:-1,format=rgba,"
             "colorkey=black:0.18:0.12[lg];"
-            "[bg][lg]overlay=W-w-16:14[outv]"
+            "[bg][lg]overlay=W-w-8:6[outv]"
         )
         return (
             ["-i", LOGO_IMAGE_FILE],
             ["-filter_complex", v_chain + logo_chain, "-map", "[outv]", "-map", "0:a?"]
         )
 
-    # Eger hele sekil loqo yuklenmeyibse, adi -vf ile yazini ve ya sade OMTV yazisini verir
     filters = [
         f"scale={width}:{height},format=yuv420p",
-        "drawtext=text='OmTv':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-18:y=16"
+        "drawtext=text='OmTv':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-12:y=10"
     ]
     if use_ticker:
         filters.append(
@@ -487,7 +484,7 @@ def admin_panel():
         <!-- SAG YUXARI KANAL LOQOSU (SEKIL) -->
         <div class="card">
             <h3>🖼️ Sağ Yuxarı Kanal Loqosu (OmTv Şəkli)</h3>
-            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge} — Qara fonu avtomatik silinib şəffaf şəkildə sağ yuxarı küncə yerləşdirilir:</p>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge} — Qara fonu avtomatik silinib tam sağ yuxarı küncə yerləşdirilir:</p>
             <input type="file" id="logo_file" accept="image/*">
             <button type="button" class="btn-logo" onclick="uploadLogo()">📤 LOQO ŞƏKLİNİ YÜKLƏ VƏ EFİRƏ VER</button>
             <button type="button" class="btn-logo-del" onclick="deleteLogo()">🗑 Şəkil Loqonu Sil (Yazıya Qayıt)</button>
@@ -607,7 +604,6 @@ def admin_panel():
                 }}
             }}
 
-            // --- QALEREYADAN VIDEO YUKLEME ---
             function uploadAndPlayGallery() {{
                 const fileInput = document.getElementById('gallery_file');
                 const file = fileInput.files[0];
@@ -663,7 +659,6 @@ def admin_panel():
                 xhr.send(file);
             }}
 
-            // --- TELEFON KAMERASI ---
             let mediaRecorder = null;
             let localStream = null;
             let isStreaming = false;
