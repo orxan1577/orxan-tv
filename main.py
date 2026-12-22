@@ -1,11 +1,10 @@
 import os
 import json
 import time
-import asyncio
 import threading
 import subprocess
 from collections import deque
-from fastapi import FastAPI, Body, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Body, Request
 from fastapi.responses import StreamingResponse, HTMLResponse
 
 app = FastAPI()
@@ -49,13 +48,16 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
 
 clients = []
 lock = threading.Lock()
+cam_lock = threading.Lock()
 
 state = {
     "mode": "AVTOMATIK 24/7 EFIR",
     "current_url": "",
     "override_url": None,
     "camera_live": False,
-    "process": None
+    "cam_last_ping": 0.0,
+    "process": None,
+    "cam_process": None
 }
 
 def broadcast_chunks(p):
@@ -104,12 +106,29 @@ def play_single_video(url):
     if state["process"] == p:
         state["process"] = None
 
+def stop_camera_internal():
+    with cam_lock:
+        state["camera_live"] = False
+        cp = state["cam_process"]
+        state["cam_process"] = None
+        if cp:
+            try:
+                if cp.stdin:
+                    cp.stdin.close()
+                cp.terminate()
+            except Exception:
+                pass
+
 def broadcast_loop():
     idx = 0
     while True:
         if state["camera_live"]:
-            time.sleep(0.2)
-            continue
+            # Eger telefon baglanibsa ve 15 saniye paket gelmeyibse avtomatik videolara qayit
+            if time.time() - state["cam_last_ping"] > 15:
+                stop_camera_internal()
+            else:
+                time.sleep(0.2)
+                continue
 
         if state["override_url"]:
             special_url = state["override_url"]
@@ -139,45 +158,40 @@ def start_broadcast():
     t = threading.Thread(target=broadcast_loop, daemon=True)
     t.start()
 
-def write_to_ffmpeg(proc, data: bytes):
-    if proc and proc.stdin and proc.poll() is None:
-        proc.stdin.write(data)
-        proc.stdin.flush()
-
-# --- TELEFON KAMERASINDAN CANLI YAYIM WEBSOCKET ---
-@app.websocket("/ws_camera")
-async def camera_websocket(websocket: WebSocket):
-    await websocket.accept()
+# --- TELEFON KAMERASI API (HTTP AXIN - QIRILMAZ) ---
+@app.post("/api/cam_start")
+def api_cam_start():
+    stop_camera_internal()
     state["camera_live"] = True
+    state["cam_last_ping"] = time.time()
     state["mode"] = "🔴 CANLI KAMERA YAYIMI (TELEFON)"
     state["current_url"] = "Telefon Kamerası (Canlı Efir)"
 
-    old_proc = state["process"]
-    if old_proc:
+    if state["process"]:
         try:
-            old_proc.terminate()
+            state["process"].terminate()
         except Exception:
             pass
-    await asyncio.sleep(0.4)
+    time.sleep(0.3)
 
     cam_proc = subprocess.Popen(
         [
             "ffmpeg",
             "-fflags", "+genpts+discardcorrupt",
-            "-analyzeduration", "500000",
-            "-probesize", "500000",
             "-i", "pipe:0",
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
-            "-g", "30",
-            "-keyint_min", "30",
+            "-pix_fmt", "yuv420p",
+            "-r", "24",
+            "-g", "24",
+            "-keyint_min", "24",
             "-sc_threshold", "0",
-            "-b:v", "1200k",
-            "-maxrate", "1200k",
-            "-bufsize", "2400k",
-            "-s", "854x480",
-            "-af", "aresample=async=1",
+            "-b:v", "1000k",
+            "-maxrate", "1000k",
+            "-bufsize", "2000k",
+            "-s", "640x480",
+            "-af", "aresample=async=1:first_pts=0",
             "-c:a", "aac",
             "-b:a", "128k",
             "-ar", "44100",
@@ -190,30 +204,32 @@ async def camera_websocket(websocket: WebSocket):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL
     )
-    state["process"] = cam_proc
+    state["cam_process"] = cam_proc
+    threading.Thread(target=broadcast_chunks, args=(cam_proc,), daemon=True).start()
+    return {"ok": True}
 
-    out_thread = threading.Thread(target=broadcast_chunks, args=(cam_proc,), daemon=True)
-    out_thread.start()
+@app.post("/api/cam_chunk")
+async def api_cam_chunk(request: Request):
+    if not state["camera_live"]:
+        return {"ok": False, "error": "Kamera aktiv deyil"}
+    data = await request.body()
+    state["cam_last_ping"] = time.time()
+    with cam_lock:
+        cp = state["cam_process"]
+        if cp and cp.stdin and cp.poll() is None:
+            try:
+                cp.stdin.write(data)
+                cp.stdin.flush()
+                return {"ok": True}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        else:
+            return {"ok": False, "error": "FFmpeg prosesi dayandi"}
 
-    try:
-        while True:
-            msg = await websocket.receive()
-            if msg["type"] == "websocket.disconnect":
-                break
-            if "bytes" in msg and msg["bytes"]:
-                await asyncio.to_thread(write_to_ffmpeg, cam_proc, msg["bytes"])
-    except (WebSocketDisconnect, Exception):
-        pass
-    finally:
-        try:
-            if cam_proc.stdin:
-                cam_proc.stdin.close()
-            cam_proc.terminate()
-        except Exception:
-            pass
-        if state["process"] == cam_proc:
-            state["process"] = None
-        state["camera_live"] = False
+@app.post("/api/cam_stop")
+def api_cam_stop():
+    stop_camera_internal()
+    return {"ok": True}
 
 # --- REJISSOR PULTU (/admin) ---
 @app.get("/admin", response_class=HTMLResponse)
@@ -250,6 +266,7 @@ def admin_panel():
             .live-badge {{ background: #ef4444; color: white; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 13px; }}
             .viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
             video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
+            #cam_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
             input[type=text], select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; }}
             .btn-cam-start {{ width: 100%; padding: 13px; background: #ef4444; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
             .btn-cam-stop {{ width: 100%; padding: 13px; background: #64748b; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; display: none; margin-top: 8px; }}
@@ -283,6 +300,7 @@ def admin_panel():
             </select>
             <button type="button" id="btnStartCam" class="btn-cam-start" onclick="startCameraLive()">🔴 KAMERANI AÇ VƏ CANLI YAYIMLA</button>
             <button type="button" id="btnStopCam" class="btn-cam-stop" onclick="stopCameraLive()">⏹ CANLI YAYIMI BİTİR</button>
+            <div id="cam_status"></div>
             <video id="preview" autoplay muted playsinline></video>
         </div>
 
@@ -340,11 +358,42 @@ def admin_panel():
 
             let mediaRecorder = null;
             let localStream = null;
-            let ws = null;
-            let pingTimer = null;
+            let isStreaming = false;
+            let chunkQueue = [];
+            let isUploading = false;
+            let sentCount = 0;
+
+            async function processUploadQueue() {{
+                if (isUploading || chunkQueue.length === 0 || !isStreaming) return;
+                isUploading = true;
+                const blob = chunkQueue.shift();
+                try {{
+                    const res = await fetch('/api/cam_chunk', {{
+                        method: 'POST',
+                        body: blob
+                    }});
+                    const data = await res.json();
+                    if (data.ok) {{
+                        sentCount++;
+                        document.getElementById('cam_status').style.color = '#4ade80';
+                        document.getElementById('cam_status').innerText = '🔴 CANLI EFİR GEDİR (' + sentCount + ' saniyə)';
+                    }} else {{
+                        document.getElementById('cam_status').style.color = '#f87171';
+                        document.getElementById('cam_status').innerText = 'Xəta: ' + (data.error || 'Yayım dayandı');
+                    }}
+                }} catch (e) {{
+                    document.getElementById('cam_status').innerText = 'İnternet gözlənilir...';
+                }}
+                isUploading = false;
+                if (chunkQueue.length > 0) processUploadQueue();
+            }}
 
             async function startCameraLive() {{
+                const statusEl = document.getElementById('cam_status');
                 try {{
+                    statusEl.style.color = '#38bdf8';
+                    statusEl.innerText = 'Kamera açılır...';
+
                     const facing = document.getElementById('cam_facing').value;
                     localStream = await navigator.mediaDevices.getUserMedia({{
                         video: {{ facingMode: facing, width: {{ ideal: 640 }}, height: {{ ideal: 480 }} }},
@@ -355,59 +404,49 @@ def admin_panel():
                     videoEl.srcObject = localStream;
                     videoEl.style.display = 'block';
 
-                    const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-                    ws = new WebSocket(proto + window.location.host + '/ws_camera');
+                    await fetch('/api/cam_start', {{ method: 'POST' }});
 
-                    ws.onopen = () => {{
-                        let options = {{ mimeType: 'video/webm;codecs=vp8,opus' }};
-                        if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
-                            options = {{ mimeType: 'video/webm' }};
+                    isStreaming = true;
+                    sentCount = 0;
+                    chunkQueue = [];
+
+                    let options = {{ mimeType: 'video/webm;codecs=vp8,opus' }};
+                    if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
+                        options = {{ mimeType: 'video/webm' }};
+                    }}
+                    if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
+                        options = {{}};
+                    }}
+
+                    mediaRecorder = new MediaRecorder(localStream, options);
+                    mediaRecorder.ondataavailable = (e) => {{
+                        if (e.data && e.data.size > 0 && isStreaming) {{
+                            chunkQueue.push(e.data);
+                            processUploadQueue();
                         }}
-                        if (!MediaRecorder.isTypeSupported(options.mimeType)) {{
-                            options = {{}};
-                        }}
-                        mediaRecorder = new MediaRecorder(localStream, options);
-                        mediaRecorder.ondataavailable = (e) => {{
-                            if (e.data && e.data.size > 0 && ws && ws.readyState === WebSocket.OPEN) {{
-                                ws.send(e.data);
-                            }}
-                        }};
-                        mediaRecorder.start(500);
-
-                        pingTimer = setInterval(() => {{
-                            if (ws && ws.readyState === WebSocket.OPEN) {{
-                                ws.send("ping");
-                            }}
-                        }}, 10000);
-
-                        document.getElementById('btnStartCam').style.display = 'none';
-                        document.getElementById('btnStopCam').style.display = 'block';
                     }};
+                    mediaRecorder.start(1000);
 
-                    ws.onclose = () => {{
-                        stopCameraLive();
-                    }};
+                    document.getElementById('btnStartCam').style.display = 'none';
+                    document.getElementById('btnStopCam').style.display = 'block';
                 }} catch (err) {{
-                    alert("Kameraya icazə verilmədi və ya xəta baş verdi: " + err.message);
+                    statusEl.style.color = '#f87171';
+                    statusEl.innerText = 'Xəta: ' + err.message;
                 }}
             }}
 
-            function stopCameraLive() {{
-                if (pingTimer) {{
-                    clearInterval(pingTimer);
-                    pingTimer = null;
-                }}
+            async function stopCameraLive() {{
+                isStreaming = false;
+                chunkQueue = [];
                 if (mediaRecorder && mediaRecorder.state !== 'inactive') {{
                     mediaRecorder.stop();
                 }}
                 if (localStream) {{
                     localStream.getTracks().forEach(track => track.stop());
                 }}
-                if (ws) {{
-                    ws.close();
-                    ws = null;
-                }}
+                await fetch('/api/cam_stop', {{ method: 'POST' }}).catch(() => {{}});
                 document.getElementById('preview').style.display = 'none';
+                document.getElementById('cam_status').innerText = '';
                 document.getElementById('btnStartCam').style.display = 'block';
                 document.getElementById('btnStopCam').style.display = 'none';
             }}
@@ -452,6 +491,7 @@ def api_delete_video(data: dict = Body(...)):
 def api_play(data: dict = Body(...)):
     u = str(data.get("video_url", "")).strip()
     if u:
+        stop_camera_internal()
         state["override_url"] = u
         if state["process"]:
             try:
@@ -462,6 +502,7 @@ def api_play(data: dict = Body(...)):
 
 @app.post("/api/auto")
 def api_auto():
+    stop_camera_internal()
     state["override_url"] = None
     if state["process"]:
         try:
