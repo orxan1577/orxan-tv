@@ -22,6 +22,7 @@ LOGO_IMAGE_FILE = "channel_logo.png"
 EPG_FILE = "epg.json"
 STATE_FILE = "player_state.json"
 COOKIES_FILE = "yt_cookies.txt"
+LIVE_SOURCE_FILE = "live_source.json"
 GALLERY_QUEUE_DIR = "/tmp/gallery_queue"
 
 os.makedirs(GALLERY_QUEUE_DIR, exist_ok=True)
@@ -137,6 +138,23 @@ def sync_file_to_github(repo_path: str, raw_bytes: bytes, commit_msg: str):
 def delete_file_from_github(repo_path: str, commit_msg: str):
     if get_github_token():
         threading.Thread(target=_github_delete_worker, args=(repo_path, commit_msg), daemon=True).start()
+
+def load_live_source() -> str:
+    if os.path.exists(LIVE_SOURCE_FILE):
+        try:
+            with open(LIVE_SOURCE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return str(data.get("url", "")).strip()
+        except Exception:
+            pass
+    return ""
+
+def save_live_source(url: str, sync_gh=True):
+    raw = json.dumps({"url": url.strip(), "updated_at": time.time()}, ensure_ascii=False, indent=2).encode("utf-8")
+    with open(LIVE_SOURCE_FILE, "wb") as f:
+        f.write(raw)
+    if sync_gh:
+        sync_file_to_github(LIVE_SOURCE_FILE, raw, "Update live source URL from admin panel")
 
 def load_saved_index() -> int:
     if os.path.exists(STATE_FILE):
@@ -328,6 +346,7 @@ state = {
     "current_url": "",
     "override_url": None,
     "override_label": None,
+    "live_source_url": load_live_source(),
     "playing_gallery": False,
     "camera_live": False,
     "cam_last_ping": 0.0,
@@ -490,6 +509,13 @@ def broadcast_loop():
                 pass
             continue
 
+        if state.get("live_source_url"):
+            live_url = state["live_source_url"]
+            state["mode"] = "📡 CANLI YAYIM (AVTOMATİK 24/7)"
+            play_single_video(live_url, f"📡 Canlı Yayım: {live_url}")
+            time.sleep(1)
+            continue
+
         if state["override_url"]:
             special_url = state["override_url"]
             special_label = state["override_label"]
@@ -513,7 +539,7 @@ def broadcast_loop():
         url = VIDEOS[idx]
         play_single_video(url)
 
-        if not state["override_url"] and not state["camera_live"] and not get_gallery_queue() and VIDEOS:
+        if not state["override_url"] and not state.get("live_source_url") and not state["camera_live"] and not get_gallery_queue() and VIDEOS:
             idx = (idx + 1) % len(VIDEOS)
             save_current_index(idx)
 
@@ -729,6 +755,7 @@ def admin_panel():
     safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
     safe_epg_title = CURRENT_EPG.get("title", "").replace('"', '&quot;')
     safe_epg_desc = CURRENT_EPG.get("desc", "").replace("<", "&lt;").replace(">", "&gt;")
+    safe_live_url = (state.get("live_source_url") or "").replace('"', '&quot;')
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
     cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib (YouTube bloklasa əlavə edin)"
@@ -804,9 +831,10 @@ def admin_panel():
         </div>
 
         <div class="card">
-            <h3>▶️ YouTube və ya Video Linki Yayımla (1 Dəfəlik)</h3>
-            <input type="text" id="custom_url" placeholder="https://www.youtube.com/watch?v=... və ya https://youtu.be/...">
-            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER</button>
+            <h3>📡 Canlı Yayım Linki (M3U8 / AzTV / ATV / YouTube — 24/7)</h3>
+            <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Linki yapışdırıb <b>İNDİ EFİRƏ VER</b> basın. Paneldən çıxsanız belə <b>24/7 avtomatik</b> efirdə qalacaq:</p>
+            <input type="text" id="custom_url" value="{safe_live_url}" placeholder="https://...m3u8 və ya YouTube canlı linki">
+            <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER (24/7)</button>
             <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
 
@@ -1198,8 +1226,10 @@ def api_play(data: dict = Body(...)):
     u = str(data.get("video_url", "")).strip()
     if u:
         stop_camera_internal()
-        state["override_url"] = u
+        state["live_source_url"] = u
+        state["override_url"] = None
         state["override_label"] = None
+        save_live_source(u, sync_gh=True)
         if state["process"]:
             try:
                 state["process"].terminate()
@@ -1211,8 +1241,10 @@ def api_play(data: dict = Body(...)):
 def api_auto():
     stop_camera_internal()
     clear_gallery_queue()
+    state["live_source_url"] = ""
     state["override_url"] = None
     state["override_label"] = None
+    save_live_source("", sync_gh=True)
     if state["process"]:
         try:
             state["process"].terminate()
@@ -1254,6 +1286,7 @@ def client_stream(client_obj):
                 clients.remove(client_obj)
 
 @app.get("/orxantv")
+@app.get("/orxantv.m3u8")
 def tv(request: Request):
     forwarded = request.headers.get("x-forwarded-for")
     client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "Naməlum IP")
