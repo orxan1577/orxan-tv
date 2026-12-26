@@ -95,7 +95,9 @@ state = {
     "process": None,
     "cam_process": None,
     "last_ffmpeg_error": "",
-    "bytes_sent": 0
+    "bytes_sent": 0,
+    "current_index": 0,
+    "current_elapsed": 0.0
 }
 
 # =========================================================
@@ -215,7 +217,7 @@ def delete_file_from_github(repo_path: str, commit_msg: str):
 
 
 # =========================================================
-# FILE STORAGE
+# FILE STORAGE (QALDIĞI SANİYƏNİ DƏ SAXLAYIR)
 # =========================================================
 
 def load_live_source() -> str:
@@ -241,21 +243,25 @@ def save_live_source(url: str, sync_gh=True):
         sync_file_to_github(LIVE_SOURCE_FILE, raw, "Update live source URL from admin panel")
 
 
-def load_saved_index() -> int:
+def load_saved_state():
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return int(data.get("index", 0))
+                return int(data.get("index", 0)), float(data.get("elapsed", 0.0))
         except Exception:
             pass
-    return 0
+    return 0, 0.0
 
 
-def save_current_index(idx: int):
+def save_current_state(idx: int, elapsed: float = 0.0):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"index": idx, "updated_at": time.time()}, f)
+            json.dump({
+                "index": idx,
+                "elapsed": round(max(0.0, elapsed), 1),
+                "updated_at": time.time()
+            }, f)
     except Exception:
         pass
 
@@ -545,7 +551,7 @@ def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
 
 
 # =========================================================
-# HLS PRODUCER (7 SANİYƏ)
+# HLS PRODUCER (4 SANİYƏ — CANLI NÖQTƏDƏN DAVAM)
 # =========================================================
 
 def build_hls_output_args():
@@ -557,10 +563,10 @@ def build_hls_output_args():
         "-profile:v", "baseline",
         "-level", "3.0",
         "-r", "24",
-        "-g", "168",
-        "-keyint_min", "168",
+        "-g", "96",
+        "-keyint_min", "96",
         "-sc_threshold", "0",
-        "-force_key_frames", "expr:gte(t,n_forced*7)",
+        "-force_key_frames", "expr:gte(t,n_forced*4)",
         "-b:v", "750k",
         "-maxrate", "850k",
         "-bufsize", "1700k",
@@ -569,18 +575,27 @@ def build_hls_output_args():
         "-ar", "44100",
         "-ac", "2",
         "-f", "hls",
-        "-hls_time", "7",
-        "-hls_list_size", "6",
+        "-hls_time", "4",
+        "-hls_list_size", "5",
         "-hls_delete_threshold", "3",
         "-hls_start_number_source", "epoch",
-        "-hls_flags", "delete_segments+append_list+omit_endlist+independent_segments",
+        "-hls_flags", "delete_segments+omit_endlist+independent_segments",
         "-hls_base_url", "/hls/",
         "-hls_segment_filename", HLS_SEGMENT_PATTERN,
         HLS_PLAYLIST
     ]
 
 
-def play_single_video(url, display_label=None):
+def track_elapsed_worker(proc, idx, start_offset):
+    start_ts = time.time()
+    while proc.poll() is None:
+        elapsed = start_offset + (time.time() - start_ts)
+        state["current_elapsed"] = elapsed
+        save_current_state(idx, elapsed)
+        time.sleep(5)
+
+
+def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
     with producer_lock:
         state["current_url"] = display_label if display_label else url
         state["last_ffmpeg_error"] = ""
@@ -615,6 +630,8 @@ def play_single_video(url, display_label=None):
                     "-reconnect_delay_max", "5"
                 ])
             if ".m3u8" not in s_str.lower():
+                if start_sec > 1.0:
+                    cmd.extend(["-ss", str(int(start_sec))])
                 cmd.append("-re")
             cmd.extend(["-i", s_str])
 
@@ -627,6 +644,12 @@ def play_single_video(url, display_label=None):
             p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             state["process"] = p
             threading.Thread(target=read_ffmpeg_stderr, args=(p,), daemon=True).start()
+            if track_idx is not None:
+                threading.Thread(
+                    target=track_elapsed_worker,
+                    args=(p, track_idx, start_sec),
+                    daemon=True
+                ).start()
             p.wait()
         except Exception as e:
             state["last_ffmpeg_error"] = str(e)
@@ -662,7 +685,9 @@ def stop_camera_internal():
 # =========================================================
 
 def broadcast_loop():
-    idx = load_saved_index()
+    idx, resume_sec = load_saved_state()
+    first_boot = True
+
     while True:
         try:
             if state["camera_live"]:
@@ -712,10 +737,19 @@ def broadcast_loop():
 
             if idx >= len(VIDEOS):
                 idx = 0
-            save_current_index(idx)
+                resume_sec = 0.0
+
+            start_at = resume_sec if first_boot else 0.0
+            first_boot = False
+            resume_sec = 0.0
+
+            state["current_index"] = idx
+            state["current_elapsed"] = start_at
+            save_current_state(idx, start_at)
+
             state["mode"] = f"AVTOMATIK 24/7 EFIR ({idx + 1}/{len(VIDEOS)})"
             url = VIDEOS[idx]
-            play_single_video(url)
+            play_single_video(url, start_sec=start_at, track_idx=idx)
 
             if (
                 not state["override_url"]
@@ -725,7 +759,7 @@ def broadcast_loop():
                 and VIDEOS
             ):
                 idx = (idx + 1) % len(VIDEOS)
-                save_current_index(idx)
+                save_current_state(idx, 0.0)
         except Exception as e:
             state["last_ffmpeg_error"] = str(e)
             time.sleep(2)
@@ -985,7 +1019,7 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 </style>
 </head>
 <body>
-<h2>📺 OmTv — Efir İdarəetmə Pultu (HLS 7 san)</h2>
+<h2>📺 OmTv — Efir İdarəetmə Pultu (HLS 4 san)</h2>
 <div class="card">
   <span class="live-badge">● CANLI EFİR (24/7 ARXA PLAN AKTİVDİR)</span>
   <div class="gh-badge">{gh_badge}</div>
