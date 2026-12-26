@@ -351,7 +351,9 @@ state = {
     "camera_live": False,
     "cam_last_ping": 0.0,
     "process": None,
-    "cam_process": None
+    "cam_process": None,
+    "last_ffmpeg_error": "",
+    "bytes_sent": 0
 }
 
 def xml_escape(text: str) -> str:
@@ -406,12 +408,23 @@ def get_unique_viewers():
             }
     return list(unique.values())
 
+def read_ffmpeg_stderr(p):
+    err_lines = deque(maxlen=8)
+    try:
+        for line in iter(p.stderr.readline, b""):
+            txt = line.decode("utf-8", errors="ignore").strip()
+            if txt:
+                err_lines.append(txt)
+                state["last_ffmpeg_error"] = " | ".join(list(err_lines)[-2:])
+    except Exception:
+        pass
+
 def broadcast_chunks(p):
-    # Izleyici olsa da, olmasa da arxa planda fasiləsiz oxuyur və buferi yeniləyir
     while True:
         chunk = p.stdout.read(16384)
         if not chunk:
             break
+        state["bytes_sent"] += len(chunk)
         with lock:
             instant_buffer.append(chunk)
             for c in list(clients):
@@ -422,27 +435,37 @@ def broadcast_chunks(p):
 
 def play_single_video(url, display_label=None):
     state["current_url"] = display_label if display_label else url
+    state["last_ffmpeg_error"] = ""
+    state["bytes_sent"] = 0
 
     stream_urls, err = resolve_stream_urls(url)
     if not stream_urls:
         state["current_url"] = f"⚠️ Açılmadı ({err}): {url}"
-        time.sleep(2)
+        time.sleep(3)
         return
 
     audio_idx = 1 if len(stream_urls) > 1 else 0
     extra_inputs, filter_args = build_ffmpeg_video_args(854, 480, audio_input_index=audio_idx)
 
-    cmd = ["ffmpeg", "-fflags", "+genpts+discardcorrupt", "-probesize", "65536", "-analyzeduration", "1000000"]
+    cmd = [
+        "ffmpeg",
+        "-loglevel", "error",
+        "-fflags", "+genpts+discardcorrupt",
+        "-probesize", "5000000",
+        "-analyzeduration", "5000000"
+    ]
     for s_url in stream_urls:
-        if str(s_url).startswith("http"):
+        s_str = str(s_url)
+        if s_str.startswith("http"):
             cmd.extend([
                 "-user_agent", UA,
                 "-reconnect", "1",
-                "-reconnect_at_eof", "1",
                 "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "10"
+                "-reconnect_delay_max", "5"
             ])
-        cmd.extend(["-re", "-i", s_url])
+        if ".m3u8" not in s_str.lower():
+            cmd.append("-re")
+        cmd.extend(["-i", s_str])
 
     cmd.extend(extra_inputs)
     cmd.extend(filter_args)
@@ -469,10 +492,14 @@ def play_single_video(url, display_label=None):
         "pipe:1"
     ])
 
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     state["process"] = p
+    t_err = threading.Thread(target=read_ffmpeg_stderr, args=(p,), daemon=True)
+    t_err.start()
     broadcast_chunks(p)
     p.wait()
+    if state["bytes_sent"] == 0:
+        time.sleep(2)
     if state["process"] == p:
         state["process"] = None
 
@@ -818,6 +845,7 @@ def admin_panel():
             <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
             <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
             <p style="word-break: break-all; font-size: 13px; color: #94a3b8;"><b>Hazırda gedir:</b> <span id="cur_url">{state["current_url"]}</span></p>
+            <p style="word-break: break-all; font-size: 12px; color: #f87171;"><b>FFmpeg Xəta:</b> <span id="ff_err">{state["last_ffmpeg_error"] or "Yoxdur"}</span></p>
 
             <div class="device-box">
                 <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Cihazlar:</b>
@@ -1145,6 +1173,9 @@ def admin_panel():
                     document.getElementById('viewer_count').innerText = data.izleyici_sayi;
                     document.getElementById('efir_mode').innerText = data.rejim;
                     document.getElementById('cur_url').innerText = data.hazirda_gedir;
+                    if (document.getElementById('ff_err')) {{
+                        document.getElementById('ff_err').innerText = data.ffmpeg_xeta || 'Yoxdur';
+                    }}
                     if (document.getElementById('q_count')) {{
                         document.getElementById('q_count').innerText = data.qalereya_novbe || 0;
                     }}
@@ -1267,7 +1298,9 @@ def stats():
         "cihazlar": unique_viewers,
         "qalereya_novbe": len(get_gallery_queue()),
         "rejim": state["mode"],
-        "hazirda_gedir": state["current_url"]
+        "hazirda_gedir": state["current_url"],
+        "gonderilen_kb": round(state["bytes_sent"] / 1024, 1),
+        "ffmpeg_xeta": state["last_ffmpeg_error"]
     }
 
 @app.get("/")
