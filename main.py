@@ -497,7 +497,7 @@ def parse_device_info(user_agent):
 def register_viewer(request):
     forwarded = request.headers.get("x-forwarded-for")
     ip = (
-        forwarded.split(",")[0].strip()
+forwarded.split(",")[0].strip()
         if forwarded
         else (
             request.client.host
@@ -635,7 +635,6 @@ def build_hls_output_args():
         "-profile:v", "baseline",
         "-level", "3.0",
 
-        # 24 FPS, 30 saniyəlik GOP
         "-r", "24",
         "-g", "720",
         "-keyint_min", "720",
@@ -1233,7 +1232,6 @@ def api_delete_video(data: dict = Body(...)):
     return {"ok": True}
 
 
-# BÜTÜN VİDEO LİNKLƏRİNİ SİL
 @app.post("/api/clear_videos")
 def api_clear_videos():
     global VIDEOS
@@ -1243,7 +1241,6 @@ def api_clear_videos():
     VIDEOS = []
     save_videos(VIDEOS)
 
-    # Hazırda siyahıdan video gedirsə, FFmpeg dayandırılır.
     if state.get("current_url") in old_videos:
         terminate_ffmpeg(state.get("process"))
 
@@ -1315,7 +1312,6 @@ def home():
 # REAL HLS ENDPOINTS
 # =========================================================
 
-# Əsas ünvan: /orxantv
 @app.get("/orxantv")
 def tv_compat(request: Request):
     return tv_hls(request)
@@ -1371,8 +1367,6 @@ def hls_segment(filename: str, request: Request):
             "Access-Control-Allow-Origin": "*"
         }
     )
-
-
 # =========================================================
 # ADMIN PANEL
 # =========================================================
