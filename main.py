@@ -545,7 +545,7 @@ def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
 
 
 # =========================================================
-# HLS PRODUCER (30 SANİYƏ)
+# HLS PRODUCER (7 SANİYƏ)
 # =========================================================
 
 def build_hls_output_args():
@@ -557,10 +557,10 @@ def build_hls_output_args():
         "-profile:v", "baseline",
         "-level", "3.0",
         "-r", "24",
-        "-g", "720",
-        "-keyint_min", "720",
+        "-g", "168",
+        "-keyint_min", "168",
         "-sc_threshold", "0",
-        "-force_key_frames", "expr:gte(t,n_forced*30)",
+        "-force_key_frames", "expr:gte(t,n_forced*7)",
         "-b:v", "750k",
         "-maxrate", "850k",
         "-bufsize", "1700k",
@@ -569,8 +569,8 @@ def build_hls_output_args():
         "-ar", "44100",
         "-ac", "2",
         "-f", "hls",
-        "-hls_time", "30",
-        "-hls_list_size", "5",
+        "-hls_time", "7",
+        "-hls_list_size", "6",
         "-hls_delete_threshold", "3",
         "-hls_start_number_source", "epoch",
         "-hls_flags", "delete_segments+append_list+omit_endlist+independent_segments",
@@ -985,7 +985,7 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 </style>
 </head>
 <body>
-<h2>📺 OmTv — Efir İdarəetmə Pultu (HLS 30 san)</h2>
+<h2>📺 OmTv — Efir İdarəetmə Pultu (HLS 7 san)</h2>
 <div class="card">
   <span class="live-badge">● CANLI EFİR (24/7 ARXA PLAN AKTİVDİR)</span>
   <div class="gh-badge">{gh_badge}</div>
