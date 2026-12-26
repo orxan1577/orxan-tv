@@ -273,7 +273,7 @@ save_ticker(CURRENT_TICKER, sync_gh=False)
 def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
-def build_ffmpeg_video_args(width=854, height=480, audio_input_index=0):
+def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
     logo_idx = audio_input_index + 1
@@ -337,7 +337,7 @@ VIDEOS = load_videos()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
 
 clients = []
-instant_buffer = deque(maxlen=16)
+instant_buffer = deque(maxlen=32)
 lock = threading.Lock()
 cam_lock = threading.Lock()
 
@@ -445,7 +445,7 @@ def play_single_video(url, display_label=None):
         return
 
     audio_idx = 1 if len(stream_urls) > 1 else 0
-    extra_inputs, filter_args = build_ffmpeg_video_args(854, 480, audio_input_index=audio_idx)
+    extra_inputs, filter_args = build_ffmpeg_video_args(640, 360, audio_input_index=audio_idx)
 
     cmd = [
         "ffmpeg",
@@ -473,16 +473,17 @@ def play_single_video(url, display_label=None):
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
+        "-threads", "0",
         "-profile:v", "baseline",
-        "-level", "3.1",
-        "-g", "15",
-        "-keyint_min", "15",
+        "-level", "3.0",
+        "-g", "30",
+        "-keyint_min", "30",
         "-sc_threshold", "0",
-        "-b:v", "1100k",
-        "-maxrate", "1100k",
-        "-bufsize", "1600k",
+        "-b:v", "750k",
+        "-maxrate", "850k",
+        "-bufsize", "1700k",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-b:a", "96k",
         "-ar", "44100",
         "-ac", "2",
         "-muxdelay", "0",
@@ -702,7 +703,7 @@ def api_cam_start():
             pass
     time.sleep(0.2)
 
-    extra_inputs, filter_args = build_ffmpeg_video_args(640, 480, audio_input_index=0)
+    extra_inputs, filter_args = build_ffmpeg_video_args(640, 360, audio_input_index=0)
     cmd = [
         "ffmpeg",
         "-fflags", "+genpts+discardcorrupt",
@@ -714,17 +715,19 @@ def api_cam_start():
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
+        "-threads", "0",
         "-profile:v", "baseline",
+        "-level", "3.0",
         "-r", "24",
-        "-g", "15",
-        "-keyint_min", "15",
+        "-g", "30",
+        "-keyint_min", "30",
         "-sc_threshold", "0",
-        "-b:v", "1000k",
-        "-maxrate", "1000k",
-        "-bufsize", "1500k",
+        "-b:v", "750k",
+        "-maxrate", "850k",
+        "-bufsize", "1700k",
         "-af", "aresample=async=1:first_pts=0",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-b:a", "96k",
         "-ar", "44100",
         "-ac", "2",
         "-muxdelay", "0",
