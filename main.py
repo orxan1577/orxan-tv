@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -53,20 +52,8 @@ DEFAULT_EPG = {
     "auto_video": True
 }
 
-DEFAULT_VIDEOS = [
-    "https://files.catbox.moe/ryxzkf.mp4",
-    "https://files.catbox.moe/0k22w7.mp4",
-    "https://files.catbox.moe/fqh6kl.mp4",
-    "https://files.catbox.moe/3jvkft.mp4",
-    "https://files.catbox.moe/vw01fx.mp4",
-    "https://files.catbox.moe/1f3w6a.mp4",
-    "https://files.catbox.moe/xbs7ez.mp4",
-    "https://files.catbox.moe/tf08q2.mp4",
-    "https://files.catbox.moe/q3nkb7.mp4",
-    "https://files.catbox.moe/yk8j0f.mp4",
-    "https://files.catbox.moe/ynx5ww.mp4",
-    "https://files.catbox.moe/ii55o1.mp4",
-]
+# Yeni quraşdırmada video siyahısı boş başlayır.
+DEFAULT_VIDEOS = []
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -636,7 +623,7 @@ def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
 
 
 # =========================================================
-# HLS PRODUCER
+# HLS PRODUCER — 30 SANİYƏLİK HİSSƏLƏR
 # =========================================================
 
 def build_hls_output_args():
@@ -647,22 +634,27 @@ def build_hls_output_args():
         "-threads", "2",
         "-profile:v", "baseline",
         "-level", "3.0",
+
+        # 24 FPS, 30 saniyəlik GOP
         "-r", "24",
-        "-g", "48",
-        "-keyint_min", "48",
+        "-g", "720",
+        "-keyint_min", "720",
         "-sc_threshold", "0",
-        "-force_key_frames", "expr:gte(t,n_forced*2)",
+        "-force_key_frames", "expr:gte(t,n_forced*30)",
+
         "-b:v", "650k",
         "-maxrate", "750k",
         "-bufsize", "1300k",
+
         "-c:a", "aac",
         "-b:a", "96k",
         "-ar", "44100",
         "-ac", "2",
+
         "-f", "hls",
-        "-hls_time", "2",
-        "-hls_list_size", "8",
-        "-hls_delete_threshold", "3",
+        "-hls_time", "30",
+        "-hls_list_size", "12",
+        "-hls_delete_threshold", "5",
         "-hls_start_number_source", "epoch",
         "-hls_flags",
         "delete_segments+append_list+omit_endlist+independent_segments",
@@ -1241,6 +1233,27 @@ def api_delete_video(data: dict = Body(...)):
     return {"ok": True}
 
 
+# BÜTÜN VİDEO LİNKLƏRİNİ SİL
+@app.post("/api/clear_videos")
+def api_clear_videos():
+    global VIDEOS
+
+    old_videos = list(VIDEOS)
+
+    VIDEOS = []
+    save_videos(VIDEOS)
+
+    # Hazırda siyahıdan video gedirsə, FFmpeg dayandırılır.
+    if state.get("current_url") in old_videos:
+        terminate_ffmpeg(state.get("process"))
+
+    return {
+        "ok": True,
+        "count": 0,
+        "message": "Bütün video linkləri silindi"
+    }
+
+
 @app.post("/api/play")
 def api_play(data: dict = Body(...)):
     u = str(data.get("video_url", "")).strip()
@@ -1302,12 +1315,10 @@ def home():
 # REAL HLS ENDPOINTS
 # =========================================================
 
+# Əsas ünvan: /orxantv
 @app.get("/orxantv")
 def tv_compat(request: Request):
-    return RedirectResponse(
-        url="/orxantv.m3u8",
-        status_code=307
-    )
+    return tv_hls(request)
 
 
 @app.get("/orxantv.m3u8")
@@ -1452,8 +1463,8 @@ video {{width:100%;display:none;background:black}}
 <p>FFmpeg: <span id="error">{state["last_ffmpeg_error"]}</span></p>
 <div id="devices"></div>
 <p>HLS ünvanı:</p>
-<input readonly value="/orxantv.m3u8" onclick="this.select()">
-<a href="/orxantv.m3u8" style="color:#38bdf8">HLS yayımını aç</a>
+<input readonly value="/orxantv" onclick="this.select()">
+<a href="/orxantv" style="color:#38bdf8">HLS yayımını aç</a>
 </div>
 
 <div class="card">
@@ -1519,7 +1530,14 @@ Cari video adını açıqlamaya əlavə et
 <h3>➕ 24/7 siyahıya video əlavə et</h3>
 <input id="new_url" placeholder="Video və ya YouTube linki">
 <button class="blue" onclick="addVideo()">SİYAHIYA ƏLAVƏ ET</button>
+
 <h3>📋 Video siyahısı ({len(VIDEOS)})</h3>
+
+<button class="red" style="width:100%;margin:8px 0"
+onclick="clearAllVideos()">
+🗑 BÜTÜN VİDEO LİNKLƏRİNİ SİL
+</button>
+
 {playlist_rows}
 </div>
 
@@ -1556,30 +1574,54 @@ async function playUrl(url) {{
     await post('/api/play',{{video_url:url}});
     location.reload();
 }}
+
 function playCustom() {{
     const u=document.getElementById('custom_url').value.trim();
     if(u) playUrl(u);
 }}
+
 async function backAuto() {{
     await post('/api/auto');
     location.reload();
 }}
+
 async function addVideo() {{
     const u=document.getElementById('new_url').value.trim();
     if(!u) return alert('Link daxil edin');
     await post('/api/add_video',{{new_url:u}});
     location.reload();
 }}
+
 async function deleteVideo(index) {{
     if(confirm('Videonu silmək istəyirsiniz?')) {{
         await post('/api/delete_video',{{index}});
         location.reload();
     }}
 }}
+
+// BÜTÜN VİDEO LİNKLƏRİNİ SİL
+async function clearAllVideos() {{
+    if(!confirm('Bütün video linklərini silmək istəyirsiniz?')) return;
+
+    try {{
+        const d = await post('/api/clear_videos');
+
+        if(d.ok) {{
+            alert('Bütün video linkləri silindi');
+            location.reload();
+        }} else {{
+            alert('Video linklərini silmək mümkün olmadı');
+        }}
+    }} catch(e) {{
+        alert('Serverlə əlaqə xətası: ' + e.message);
+    }}
+}}
+
 async function saveCookies() {{
     await post('/api/cookies',{{cookies:document.getElementById('cookies').value}});
     alert('Cookies saxlandı');
 }}
+
 async function saveEpg() {{
     await post('/api/epg',{{
         title:document.getElementById('epg_title').value,
@@ -1588,10 +1630,12 @@ async function saveEpg() {{
     }});
     alert('EPG yeniləndi');
 }}
+
 async function saveTicker() {{
     await post('/api/ticker',{{text:document.getElementById('ticker').value}});
     alert('Yazı yeniləndi');
 }}
+
 async function uploadLogo() {{
     const f=document.getElementById('logo').files[0];
     if(!f) return alert('Loqo seçin');
@@ -1599,10 +1643,12 @@ async function uploadLogo() {{
     const d=await r.json();
     alert(d.ok?'Loqo yükləndi':d.error);
 }}
+
 async function deleteLogo() {{
     await post('/api/delete_logo');
     alert('Loqo silindi');
 }}
+
 async function uploadGallery() {{
     const files=Array.from(document.getElementById('gallery').files||[]);
     if(!files.length) return alert('Video seçin');
@@ -1630,6 +1676,7 @@ async function uploadGallery() {{
     document.getElementById('gallery').value='';
     refresh();
 }}
+
 let recorder=null, localStream=null, uploading=false;
 let chunks=[];
 
@@ -1707,5 +1754,3 @@ async function stopCamera() {{
 </body>
 </html>
 """
-
-
