@@ -211,7 +211,7 @@ def resolve_stream_urls(url: str):
     cmd.append(url)
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         lines = [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("http")]
         if lines:
             return lines[:2], ""
@@ -432,10 +432,16 @@ def play_single_video(url, display_label=None):
     audio_idx = 1 if len(stream_urls) > 1 else 0
     extra_inputs, filter_args = build_ffmpeg_video_args(854, 480, audio_input_index=audio_idx)
 
-    cmd = ["ffmpeg", "-probesize", "32768", "-analyzeduration", "500000"]
+    cmd = ["ffmpeg", "-fflags", "+genpts+discardcorrupt", "-probesize", "65536", "-analyzeduration", "1000000"]
     for s_url in stream_urls:
         if str(s_url).startswith("http"):
-            cmd.extend(["-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+            cmd.extend([
+                "-user_agent", UA,
+                "-reconnect", "1",
+                "-reconnect_at_eof", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "10"
+            ])
         cmd.extend(["-re", "-i", s_url])
 
     cmd.extend(extra_inputs)
@@ -833,7 +839,7 @@ def admin_panel():
         <div class="card">
             <h3>📡 Canlı Yayım Linki (M3U8 / AzTV / ATV / YouTube — 24/7)</h3>
             <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Linki yapışdırıb <b>İNDİ EFİRƏ VER</b> basın. Paneldən çıxsanız belə <b>24/7 avtomatik</b> efirdə qalacaq:</p>
-            <input type="text" id="custom_url" value="{safe_live_url}" placeholder="https://...m3u8 və ya YouTube canlı linki">
+            <input type="text" id="custom_url" value="{safe_live_url}" placeholder="https://...m3u8 və ya YouTube canlı/3 saatlıq video linki">
             <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER (24/7)</button>
             <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
         </div>
