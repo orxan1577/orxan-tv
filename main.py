@@ -388,7 +388,7 @@ def resolve_stream_urls(url: str):
         "--no-playlist",
         "--no-warnings",
         "-f",
-        "best[height<=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+        "best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
         "-g"
     ]
     if has_yt_cookies():
@@ -507,27 +507,27 @@ def read_ffmpeg_stderr(p):
 
 
 # =========================================================
-# VIDEO FILTERS
+# VIDEO FILTERS (HD 1280x720)
 # =========================================================
 
-def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
+def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
     logo_idx = audio_input_index + 1
 
     if use_logo:
-        v_chain = f"[0:v]scale={width}:{height},format=yuv420p"
+        v_chain = f"[0:v]scale={width}:{height}:flags=lanczos,format=yuv420p"
         if use_ticker:
             v_chain += (
-                f",drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
-                f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
-                f"y=h-27:x=w-mod(t*90\\,w+tw)"
+                f",drawbox=x=0:y=ih-54:w=iw:h=54:color=black@0.75:t=fill,"
+                f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=32:"
+                f"y=h-42:x=w-mod(t*130\\,w+tw)"
             )
         v_chain += "[bg];"
         logo_chain = (
-            f"[{logo_idx}:v]crop=in_w:min(in_h\\,in_w*0.52),scale=135:-1,format=rgba,"
+            f"[{logo_idx}:v]crop=in_w:min(in_h\\,in_w*0.52),scale=220:-1,format=rgba,"
             "colorkey=black:0.18:0.12[lg];"
-            "[bg][lg]overlay=W-w-8:6[outv]"
+            "[bg][lg]overlay=W-w-16:12[outv]"
         )
         return (
             ["-i", LOGO_IMAGE_FILE],
@@ -535,14 +535,14 @@ def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
         )
 
     filters = [
-        f"scale={width}:{height},format=yuv420p",
-        "drawtext=text='OmTv':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-12:y=10"
+        f"scale={width}:{height}:flags=lanczos,format=yuv420p",
+        "drawtext=text='OmTv':fontcolor=white:fontsize=38:box=1:boxcolor=black@0.55:boxborderw=10:x=w-tw-18:y=14"
     ]
     if use_ticker:
         filters.append(
-            f"drawbox=x=0:y=ih-36:w=iw:h=36:color=black@0.75:t=fill,"
-            f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=20:"
-            f"y=h-27:x=w-mod(t*90\\,w+tw)"
+            f"drawbox=x=0:y=ih-54:w=iw:h=54:color=black@0.75:t=fill,"
+            f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=32:"
+            f"y=h-42:x=w-mod(t*130\\,w+tw)"
         )
     if audio_input_index == 0:
         return ([], ["-vf", ",".join(filters)])
@@ -551,27 +551,27 @@ def build_ffmpeg_video_args(width=640, height=360, audio_input_index=0):
 
 
 # =========================================================
-# HLS PRODUCER (4 SANİYƏ — CANLI NÖQTƏDƏN DAVAM)
+# HLS PRODUCER (4 SANİYƏ — HD 720p KEYFİYYƏT)
 # =========================================================
 
 def build_hls_output_args():
     return [
         "-c:v", "libx264",
-        "-preset", "ultrafast",
+        "-preset", "veryfast",
         "-tune", "zerolatency",
-        "-threads", "2",
-        "-profile:v", "baseline",
-        "-level", "3.0",
-        "-r", "24",
-        "-g", "96",
-        "-keyint_min", "96",
+        "-threads", "0",
+        "-profile:v", "main",
+        "-level", "3.1",
+        "-r", "25",
+        "-g", "100",
+        "-keyint_min", "100",
         "-sc_threshold", "0",
         "-force_key_frames", "expr:gte(t,n_forced*4)",
-        "-b:v", "750k",
-        "-maxrate", "850k",
-        "-bufsize", "1700k",
+        "-b:v", "2500k",
+        "-maxrate", "2800k",
+        "-bufsize", "5000k",
         "-c:a", "aac",
-        "-b:a", "96k",
+        "-b:a", "128k",
         "-ar", "44100",
         "-ac", "2",
         "-f", "hls",
@@ -610,7 +610,7 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         clear_hls_files()
 
         audio_idx = 1 if len(stream_urls) > 1 else 0
-        extra_inputs, filter_args = build_ffmpeg_video_args(640, 360, audio_input_index=audio_idx)
+        extra_inputs, filter_args = build_ffmpeg_video_args(1280, 720, audio_input_index=audio_idx)
 
         cmd = [
             "ffmpeg",
@@ -889,7 +889,7 @@ def api_cam_start():
     state["mode"] = "🔴 CANLI KAMERA YAYIMI (TELEFON)"
     state["current_url"] = "Telefon Kamerası (Canlı Efir)"
 
-    extra_inputs, filter_args = build_ffmpeg_video_args(640, 360, audio_input_index=0)
+    extra_inputs, filter_args = build_ffmpeg_video_args(1280, 720, audio_input_index=0)
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -1019,7 +1019,7 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 </style>
 </head>
 <body>
-<h2>📺 OmTv — Efir İdarəetmə Pultu (HLS 4 san)</h2>
+<h2>📺 OmTv — Efir İdarəetmə Pultu (HD 720p)</h2>
 <div class="card">
   <span class="live-badge">● CANLI EFİR (24/7 ARXA PLAN AKTİVDİR)</span>
   <div class="gh-badge">{gh_badge}</div>
@@ -1242,7 +1242,7 @@ async function startCameraLive() {{
     statusEl.innerText = 'Kamera açılır...';
     const facing = document.getElementById('cam_facing').value;
     localStream = await navigator.mediaDevices.getUserMedia({{
-      video: {{ facingMode: facing, width: {{ ideal: 640 }}, height: {{ ideal: 480 }} }},
+      video: {{ facingMode: facing, width: {{ ideal: 1280 }}, height: {{ ideal: 720 }} }},
       audio: true
     }});
     const videoEl = document.getElementById('preview');
