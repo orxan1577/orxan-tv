@@ -388,7 +388,7 @@ def resolve_stream_urls(url: str):
         "--no-playlist",
         "--no-warnings",
         "-f",
-        "best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
         "-g"
     ]
     if has_yt_cookies():
