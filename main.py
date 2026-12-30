@@ -11,14 +11,13 @@ from collections import deque
 from urllib.parse import unquote
 from fastapi import FastAPI, Body, Request
 from fastapi.responses import (
-    StreamingResponse,
     HTMLResponse,
     Response,
     FileResponse,
     RedirectResponse,
 )
 
-# Bakı saatı (FFmpeg canlı saatı üçün)
+# Bakı saatı
 os.environ["TZ"] = "Asia/Baku"
 try:
     time.tzset()
@@ -32,8 +31,8 @@ app = FastAPI()
 # =========================================================
 GITHUB_REPO = "orxan1577/orxan-tv"
 GITHUB_BRANCH = "main"
-PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
+CLOCK_FILE = "/tmp/orxan_clock.txt"
 LOGO_IMAGE_FILE = "channel_logo.png"
 PAUSE_IMAGE_FILE = "pause_image.png"
 EPG_FILE = "epg.json"
@@ -41,7 +40,7 @@ STATE_FILE = "player_state.json"
 COOKIES_FILE = "yt_cookies.txt"
 LIVE_SOURCE_FILE = "live_source.json"
 
-# Qalereya videoları artıq silinmir, daimi qovluqda qalır
+# Qalereya videoları silinmir, daimi qovluqda qalır
 GALLERY_LIBRARY_DIR = os.path.abspath("gallery_library")
 HLS_DIR = "/tmp/orxan_hls"
 HLS_PLAYLIST = os.path.join(HLS_DIR, "index.m3u8")
@@ -61,21 +60,6 @@ DEFAULT_EPG = {
     "auto_video": True,
 }
 
-DEFAULT_VIDEOS = [
-    "https://files.catbox.moe/ryxzkf.mp4",
-    "https://files.catbox.moe/0k22w7.mp4",
-    "https://files.catbox.moe/fqh6kl.mp4",
-    "https://files.catbox.moe/3jvkft.mp4",
-    "https://files.catbox.moe/vw01fx.mp4",
-    "https://files.catbox.moe/1f3w6a.mp4",
-    "https://files.catbox.moe/xbs7ez.mp4",
-    "https://files.catbox.moe/tf08q2.mp4",
-    "https://files.catbox.moe/q3nkb7.mp4",
-    "https://files.catbox.moe/yk8j0f.mp4",
-    "https://files.catbox.moe/ynx5ww.mp4",
-    "https://files.catbox.moe/ii55o1.mp4",
-]
-
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "Chrome/131.0.0.0 Safari/537.36"
@@ -94,8 +78,6 @@ viewer_sessions = {}
 state = {
     "mode": "AVTOMATIK 24/7 EFIR",
     "current_url": "",
-    "override_url": None,
-    "override_label": None,
     "live_source_url": "",
     "paused": False,
     "priority_queue": deque(),
@@ -107,7 +89,34 @@ state = {
     "bytes_sent": 0,
     "current_index": 0,
     "current_elapsed": 0.0,
+    # Kəsilən videonun davam etməsi üçün
+    "resume_pending": False,
+    "resume_index": 0,
+    "resume_elapsed": 0.0,
 }
+
+# =========================================================
+# CANLI SAAT YENİLƏYİCİSİ (100% İŞLƏYƏN ÜSUL)
+# =========================================================
+def clock_updater_worker():
+    az_tz = timezone(timedelta(hours=4))
+    tmp_path = CLOCK_FILE + ".tmp"
+    while True:
+        try:
+            now_str = datetime.now(az_tz).strftime("%H:%M:%S")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(now_str)
+            os.replace(tmp_path, CLOCK_FILE)
+        except Exception:
+            pass
+        time.sleep(1)
+
+# İlk dəfə dərhal yaz
+try:
+    with open(CLOCK_FILE, "w", encoding="utf-8") as _cf:
+        _cf.write(datetime.now(timezone(timedelta(hours=4))).strftime("%H:%M:%S"))
+except Exception:
+    pass
 
 # =========================================================
 # GITHUB SYNC
@@ -312,28 +321,6 @@ def save_ticker(text: str, sync_gh=True):
         sync_file_to_github(TICKER_FILE, raw, "Update ticker from admin panel")
 
 
-def load_videos():
-    if os.path.exists(PLAYLIST_FILE):
-        try:
-            with open(PLAYLIST_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-        except Exception:
-            pass
-    save_videos(DEFAULT_VIDEOS, sync_gh=False)
-    return list(DEFAULT_VIDEOS)
-
-
-def save_videos(video_list, sync_gh=True):
-    raw = json.dumps(video_list, ensure_ascii=False, indent=2).encode("utf-8")
-    with open(PLAYLIST_FILE, "wb") as f:
-        f.write(raw)
-    if sync_gh:
-        sync_file_to_github(PLAYLIST_FILE, raw, "Update playlist from admin panel")
-
-
-VIDEOS = load_videos()
 CURRENT_EPG = load_epg()
 CURRENT_TICKER = load_ticker()
 save_ticker(CURRENT_TICKER, sync_gh=False)
@@ -347,13 +334,18 @@ def get_gallery_library_files():
     return [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
 
 
-def get_full_playlist():
-    """Həm VIDEOS siyahısını, həm də daimi qalereya videolarını birləşdirir."""
-    combined = list(VIDEOS)
-    for gf in get_gallery_library_files():
-        if gf not in combined:
-            combined.append(gf)
-    return combined
+def save_interrupt_point():
+    """Cari 7/24 videosunun qaldığı saniyəni yadda saxlayır."""
+    if (
+        not state["paused"]
+        and not state["camera_live"]
+        and not state.get("live_source_url")
+        and state["current_elapsed"] > 1.0
+    ):
+        state["resume_pending"] = True
+        state["resume_index"] = state["current_index"]
+        state["resume_elapsed"] = state["current_elapsed"]
+        save_current_state(state["current_index"], state["current_elapsed"])
 
 
 def clear_hls_files():
@@ -526,10 +518,10 @@ def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
     use_ticker = bool(CURRENT_TICKER.strip())
     logo_idx = audio_input_index + 1
 
-    # Aşağı solda canlı saat (24 saatlıq format)
+    # Canlı saat — textfile ilə 100% stabil işləyir
     clock_filter = (
-        "drawtext=text='%{localtime\\:%H\\:%M\\:%S}':"
-        "fontcolor=white:fontsize=30:box=1:boxcolor=black@0.65:boxborderw=8:"
+        f"drawtext=textfile={CLOCK_FILE}:reload=1:"
+        "fontcolor=white:fontsize=30:box=1:boxcolor=black@0.7:boxborderw=8:"
         "x=18:y=h-104"
     )
 
@@ -617,11 +609,10 @@ def track_elapsed_worker(proc, idx, start_offset):
         elapsed = start_offset + (time.time() - start_ts)
         state["current_elapsed"] = elapsed
         save_current_state(idx, elapsed)
-        time.sleep(5)
+        time.sleep(2)
 
 
 def play_pause_screen():
-    """Fasilə zamanı ekranda şəkil + canlı saat + qaçan yazı saxlayır."""
     with producer_lock:
         state["mode"] = "⏸️ EFİR FASİLƏDƏDİR (ŞƏKİL AKTİVDİR)"
         state["current_url"] = "Fasilə şəkli" if has_pause_image() else "Fasilə ekranı (Qara)"
@@ -636,7 +627,6 @@ def play_pause_screen():
         else:
             cmd.extend(["-f", "lavfi", "-re", "-i", "color=c=black:s=1280x720:r=25"])
 
-        # Səssiz audio axını ki, IPTV pleyerlər donmasın
         cmd.extend(["-f", "lavfi", "-re", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
         cmd.extend(extra_inputs)
         cmd.extend(filter_args)
@@ -727,7 +717,7 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         finally:
             if state.get("process") is p:
                 state["process"] = None
-            time.sleep(1)
+            time.sleep(0.5)
 
 
 # =========================================================
@@ -751,7 +741,7 @@ def stop_camera_internal():
 
 
 # =========================================================
-# BROADCAST LOOP
+# BROADCAST LOOP (YENİ VİDEO -> SONRA KÖHNƏ VİDEO QALDIĞI YERDƏN)
 # =========================================================
 def broadcast_loop():
     idx, resume_sec = load_saved_state()
@@ -766,75 +756,69 @@ def broadcast_loop():
                     time.sleep(0.2)
                 continue
 
-            # 1. Efir fasilədədirsə şəkli ekranda saxla
+            # 1. Efir fasilədədirsə şəkli saxla
             if state["paused"]:
                 play_pause_screen()
                 continue
 
-            # 2. Yeni əlavə olunan video varsa BİRİNCİ onu yayımla
+            # 2. Yeni video əlavə olunubsa BİRİNCİ onu yayımla
             if state["priority_queue"]:
                 next_file = state["priority_queue"].popleft()
                 if os.path.exists(next_file):
                     orig_name = os.path.basename(next_file).split("_", 1)[-1]
                     state["mode"] = f"🆕 YENİ VİDEO EFİRDƏDİR (Növbədə {len(state['priority_queue'])})"
-                    play_single_video(next_file, f"📱 Yeni Video: {orig_name}")
-                    # Video silinmir, daimi qalereya siyahısında qalır!
+                    play_single_video(next_file, f"📱 Yeni Video: {orig_name}", track_idx=None)
                 continue
 
             # 3. Xüsusi canlı yayım linki
             if state.get("live_source_url"):
                 live_url = state["live_source_url"]
                 state["mode"] = "📡 CANLI YAYIM (AVTOMATİK 24/7)"
-                play_single_video(live_url, f"📡 Canlı Yayım: {live_url}")
+                play_single_video(live_url, f"📡 Canlı Yayım: {live_url}", track_idx=None)
                 time.sleep(1)
                 continue
 
-            if state["override_url"]:
-                special_url = state["override_url"]
-                special_label = state["override_label"]
-                state["override_url"] = None
-                state["override_label"] = None
-                state["mode"] = "XUSUSI VIDEO YAYIMI"
-                play_single_video(special_url, special_label)
-                continue
-
-            # 4. 7/24 Avtomatik Siyahı (Linklər + Yaddaşdakı bütün qalereya videoları)
-            playlist = get_full_playlist()
+            # 4. 7/24 Avtomatik Qalereya Siyahısı
+            playlist = get_gallery_library_files()
             if not playlist:
-                state["mode"] = "SIYAHI BOSDUR (LINK VƏ YA VİDEO ƏLAVƏ EDİN)"
+                state["mode"] = "QALEREYA BOŞDUR (VİDEO ƏLAVƏ EDİN)"
                 state["current_url"] = "-"
                 time.sleep(1)
                 continue
 
+            # Əgər yeni video və ya fasilə əvvəlki videonu kəsibsə, həmin saniyədən davam et!
+            if state["resume_pending"]:
+                idx = state["resume_index"]
+                start_at = state["resume_elapsed"]
+                state["resume_pending"] = False
+            elif first_boot:
+                start_at = resume_sec
+                first_boot = False
+            else:
+                start_at = 0.0
+
             if idx >= len(playlist):
                 idx = 0
-                resume_sec = 0.0
-
-            start_at = resume_sec if first_boot else 0.0
-            first_boot = False
-            resume_sec = 0.0
+                start_at = 0.0
 
             state["current_index"] = idx
             state["current_elapsed"] = start_at
             save_current_state(idx, start_at)
 
             url = playlist[idx]
-            label = (
-                f"📱 Qalereya: {os.path.basename(url).split('_', 1)[-1]}"
-                if is_local_file(url)
-                else url
-            )
+            label = f"📱 Qalereya: {os.path.basename(url).split('_', 1)[-1]}"
             state["mode"] = f"AVTOMATIK 24/7 EFIR ({idx + 1}/{len(playlist)})"
             play_single_video(url, display_label=label, start_sec=start_at, track_idx=idx)
 
+            # Yalnız video normal şəkildə bitəndə növbəti videoya keç
             if (
                 not state["paused"]
                 and not state["priority_queue"]
-                and not state["override_url"]
+                and not state["resume_pending"]
                 and not state.get("live_source_url")
                 and not state["camera_live"]
             ):
-                playlist_after = get_full_playlist()
+                playlist_after = get_gallery_library_files()
                 if playlist_after:
                     idx = (idx + 1) % len(playlist_after)
                     save_current_state(idx, 0.0)
@@ -845,6 +829,7 @@ def broadcast_loop():
 
 @app.on_event("startup")
 def start_broadcast():
+    threading.Thread(target=clock_updater_worker, daemon=True).start()
     threading.Thread(target=broadcast_loop, daemon=True).start()
 
 
@@ -917,6 +902,7 @@ async def api_upload_pause_image(request: Request):
 
 @app.post("/api/pause")
 def api_pause():
+    save_interrupt_point()
     stop_camera_internal()
     state["paused"] = True
     terminate_ffmpeg(state.get("process"))
@@ -939,6 +925,7 @@ async def api_upload_logo(request: Request):
         with open(LOGO_IMAGE_FILE, "wb") as f:
             f.write(data)
         sync_file_to_github(LOGO_IMAGE_FILE, data, "Upload channel logo from admin panel")
+        save_interrupt_point()
         terminate_ffmpeg(state.get("process"))
         return {"ok": True}
     except Exception as e:
@@ -953,6 +940,7 @@ def api_delete_logo():
         except Exception:
             pass
     delete_file_from_github(LOGO_IMAGE_FILE, "Delete channel logo from admin panel")
+    save_interrupt_point()
     terminate_ffmpeg(state.get("process"))
     return {"ok": True}
 
@@ -973,9 +961,9 @@ async def api_upload_play(request: Request):
                     f.write(chunk)
         if os.path.exists(temp_part) and os.path.getsize(temp_part) > 0:
             os.replace(temp_part, final_path)
+            save_interrupt_point()
             stop_camera_internal()
             state["paused"] = False
-            # Yeni video əvvəl efirə gedir (priority queue)
             state["priority_queue"].append(final_path)
             terminate_ffmpeg(state.get("process"))
             return {"ok": True, "library_count": len(get_gallery_library_files())}
@@ -1006,6 +994,7 @@ def api_delete_gallery(data: dict = Body(...)):
 
 @app.post("/api/cam_start")
 def api_cam_start():
+    save_interrupt_point()
     stop_camera_internal()
     state["paused"] = False
     terminate_ffmpeg(state.get("process"))
@@ -1072,24 +1061,6 @@ def api_cam_stop():
 # =========================================================
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel():
-    playlist_rows = ""
-    for i, v in enumerate(VIDEOS):
-        short_name = v.split("/")[-1] if "/" in v else v
-        badge = "▶️ YT " if is_youtube_url(v) else ""
-        playlist_rows += f"""
-        <div class="list-item">
-          <div class="list-info">
-            <b>{i + 1}. {badge}{short_name}</b>
-            <div class="list-url">{v}</div>
-          </div>
-          <div class="list-actions">
-            <button type="button" class="btn-icon btn-play" onclick="playUrl('{v}')" title="İndi Efirə Ver">▶</button>
-            <button type="button" class="btn-icon btn-del" onclick="deleteVideo({i})" title="Siyahıdan Sil">🗑</button>
-          </div>
-        </div>"""
-    if not playlist_rows:
-        playlist_rows = "<p style='color:#94a3b8;'>Siyahıda heç bir link yoxdur.</p>"
-
     gallery_files = get_gallery_library_files()
     gallery_rows = ""
     for i, gf in enumerate(gallery_files):
@@ -1133,7 +1104,6 @@ def admin_panel():
   .device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
   .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
   .device-row:last-child {{ border-bottom: none; }}
-  .device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
   video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
   #cam_status, #upload_status, #logo_status, #pause_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
   input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; font-family: Arial, sans-serif; }}
@@ -1146,16 +1116,13 @@ def admin_panel():
   .btn-cam-stop {{ background: #64748b; color: white; display: none; margin-top: 8px; }}
   .btn-gallery {{ background: #a855f7; color: white; }}
   .btn-live {{ background: #22c55e; color: black; }}
-  .btn-add {{ background: #38bdf8; color: black; }}
   .btn-auto {{ background: #f59e0b; color: black; margin-top: 8px; }}
   .btn-pause {{ background: #f97316; color: white; }}
   .btn-resume {{ background: #22c55e; color: black; margin-top: 8px; }}
   .list-item {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #334155; gap: 10px; }}
   .list-info {{ overflow: hidden; }}
-  .list-url {{ font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 310px; }}
   .list-actions {{ display: flex; gap: 6px; flex-shrink: 0; }}
   .btn-icon {{ width: auto; padding: 8px 12px; margin: 0; font-size: 14px; }}
-  .btn-play {{ background: #22c55e; color: black; }}
   .btn-del {{ background: #ef4444; color: white; }}
   .progress-wrap {{ width: 100%; background: #0f172a; border-radius: 8px; overflow: hidden; height: 12px; margin-top: 8px; display: none; border: 1px solid #475569; }}
   .progress-bar {{ height: 100%; width: 0%; background: #a855f7; transition: width 0.2s; }}
@@ -1189,7 +1156,7 @@ def admin_panel():
 
 <div class="card">
   <h3>📱 Telefonun Qalereyasından Video Yayımla (7/24 Yaddaşda Qalır)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Yeni video yükləyəndə <b>birinci o yayımlanır</b>. Bitəndən sonra yaddaşda qalır və 7/24 efir siyahısına daxil olur:</p>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Yeni video yükləyəndə <b>birinci o yayımlanır</b>. Bitəndən sonra köhnə video <b>kəsildiyi saniyədən</b> davam edir:</p>
   <input type="file" id="gallery_file" accept="video/*" multiple>
   <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ İNDİ EFİRƏ VER</button>
   <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
@@ -1249,14 +1216,6 @@ def admin_panel():
   <video id="preview" autoplay muted playsinline></video>
 </div>
 
-<div class="card">
-  <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et</h3>
-  <input type="text" id="new_video_url" placeholder="https://youtu.be/... və ya https://files.catbox.moe/...">
-  <button type="button" class="btn-add" onclick="addVideo()">➕ SİYAHIYA ƏLAVƏ ET</button>
-  <h3 style="margin-top: 18px;">📋 24/7 Link Siyahısı ({len(VIDEOS)} link)</h3>
-  {playlist_rows}
-</div>
-
 <script>
 async function sendJson(url, payload) {{
   await fetch(url, {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify(payload) }});
@@ -1285,21 +1244,12 @@ async function uploadLogo() {{
 }}
 function deleteLogo() {{ sendJson('/api/delete_logo', {{}}); }}
 function saveTicker() {{ sendJson('/api/ticker', {{ text: document.getElementById('ticker_input').value }}); }}
-function playUrl(u) {{ sendJson('/api/play', {{ video_url: u }}); }}
 function playCustomInput() {{
   const u = document.getElementById('custom_url').value.trim();
   if (!u) return alert('Link daxil edin!');
-  playUrl(u);
+  sendJson('/api/play', {{ video_url: u }});
 }}
 function backAuto() {{ sendJson('/api/auto', {{}}); }}
-function addVideo() {{
-  const u = document.getElementById('new_video_url').value.trim();
-  if (!u) return alert('Link daxil edin!');
-  sendJson('/api/add_video', {{ new_url: u }});
-}}
-function deleteVideo(idx) {{
-  if (confirm('Linki silmək istəyirsiniz?')) sendJson('/api/delete_video', {{ index: idx }});
-}}
 function deleteGallery(fname) {{
   if (confirm('Bu qalereya videosunu yaddaşdan silmək istəyirsiniz?')) sendJson('/api/delete_gallery', {{ filename: fname }});
 }}
@@ -1339,7 +1289,7 @@ async function uploadAndPlayGallery() {{
     try {{ await uploadSingleFile(files[i], i, files.length, statusEl, progBar); }}
     catch (err) {{ statusEl.style.color = '#f87171'; statusEl.innerText = 'Xəta: ' + err; btn.disabled = false; return; }}
   }}
-  statusEl.innerText = '✅ Video yükləndi! İndi birinci yayımlanır və 7/24 yaddaşda qalır.';
+  statusEl.innerText = '✅ Video yükləndi! İndi birinci yayımlanır, bitəndə köhnə video qaldığı yerdən davam edəcək.';
   setTimeout(() => location.reload(), 1000);
 }}
 let mediaRecorder = null, localStream = null, isStreaming = false, chunkQueue = [], isUploading = false, sentCount = 0;
@@ -1402,7 +1352,7 @@ updateStats(); setInterval(updateStats, 3000);
 
 
 # =========================================================
-# COOKIES / EPG / TICKER / PLAYLIST APIs
+# COOKIES / EPG / TICKER / LIVE APIs
 # =========================================================
 @app.post("/api/cookies")
 def api_cookies(data: dict = Body(...)):
@@ -1435,30 +1385,8 @@ def api_ticker(data: dict = Body(...)):
     is_now_empty = len(CURRENT_TICKER) == 0
     save_ticker(CURRENT_TICKER)
     if was_empty != is_now_empty:
+        save_interrupt_point()
         terminate_ffmpeg(state.get("process"))
-    return {"ok": True}
-
-
-@app.post("/api/add_video")
-def api_add_video(data: dict = Body(...)):
-    clean_url = str(data.get("new_url", "")).strip()
-    if clean_url and clean_url not in VIDEOS:
-        VIDEOS.append(clean_url)
-        save_videos(VIDEOS)
-    return {"ok": True}
-
-
-@app.post("/api/delete_video")
-def api_delete_video(data: dict = Body(...)):
-    try:
-        idx = int(data.get("index", -1))
-    except Exception:
-        idx = -1
-    if 0 <= idx < len(VIDEOS):
-        removed = VIDEOS.pop(idx)
-        save_videos(VIDEOS)
-        if state["current_url"] == removed:
-            terminate_ffmpeg(state.get("process"))
     return {"ok": True}
 
 
@@ -1466,11 +1394,10 @@ def api_delete_video(data: dict = Body(...)):
 def api_play(data: dict = Body(...)):
     u = str(data.get("video_url", "")).strip()
     if u:
+        save_interrupt_point()
         stop_camera_internal()
         state["paused"] = False
         state["live_source_url"] = u
-        state["override_url"] = None
-        state["override_label"] = None
         save_live_source(u, sync_gh=True)
         terminate_ffmpeg(state.get("process"))
     return {"ok": True}
@@ -1481,8 +1408,6 @@ def api_auto():
     stop_camera_internal()
     state["paused"] = False
     state["live_source_url"] = ""
-    state["override_url"] = None
-    state["override_label"] = None
     save_live_source("", sync_gh=True)
     terminate_ffmpeg(state.get("process"))
     return {"ok": True}
