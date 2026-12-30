@@ -7,7 +7,7 @@ import threading
 import subprocess
 import urllib.request
 from datetime import datetime, timezone, timedelta
-from collections import deque
+from collections import deque, Counter
 from urllib.parse import unquote
 from fastapi import FastAPI, Body, Request
 from fastapi.responses import (
@@ -382,35 +382,54 @@ def has_pause_image() -> bool:
 def resolve_stream_urls(url: str):
     if is_local_file(url) or not is_youtube_url(url):
         return [url], ""
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "-f",
-        "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-        "-g",
-    ]
-    if has_yt_cookies():
-        cmd.extend(["--cookies", COOKIES_FILE])
-    else:
-        cmd.extend(["--extractor-args", "youtube:player_client=android,ios,web"])
-    cmd.append(url)
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        lines = [
-            line.strip()
-            for line in res.stdout.splitlines()
-            if line.strip().startswith("http")
+
+    def _run_ytdlp(use_cookies: bool, client_args: str = ""):
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--no-check-certificates",
+            "--geo-bypass",
+            "-f",
+            "b[height<=720][ext=mp4]/b[height<=720]/bv*[height<=720]+ba/b",
+            "-g",
         ]
-        if lines:
-            return lines[:2], ""
-        err_msg = (res.stderr or "").strip().splitlines()
-        short_err = err_msg[-1] if err_msg else "Link çıxarılmadı"
-        if "Sign in to confirm" in res.stderr or "bot" in res.stderr.lower():
-            short_err = "YouTube bot bloku! Paneldən Cookies əlavə edin."
-        return [], short_err
-    except Exception as e:
-        return [], str(e)
+        if use_cookies and has_yt_cookies():
+            cmd.extend(["--cookies", COOKIES_FILE])
+        elif client_args:
+            cmd.extend(["--extractor-args", f"youtube:player_client={client_args}"])
+        cmd.append(url)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+
+    attempts = []
+    if has_yt_cookies():
+        attempts.append((True, ""))
+    attempts.extend([
+        (False, "tv_embedded,android"),
+        (False, "android,ios,mweb"),
+        (False, "web"),
+    ])
+
+    last_err = "Link çıxarılmadı"
+    for use_ck, c_args in attempts:
+        try:
+            res = _run_ytdlp(use_ck, c_args)
+            lines = [
+                line.strip()
+                for line in res.stdout.splitlines()
+                if line.strip().startswith("http")
+            ]
+            if lines:
+                return lines[:2], ""
+            err_lines = (res.stderr or "").strip().splitlines()
+            if err_lines:
+                last_err = err_lines[-1]
+            if "Sign in to confirm" in (res.stderr or "") or "bot" in (res.stderr or "").lower():
+                last_err = "YouTube bot bloku! Paneldən təzə Cookies əlavə edin."
+        except Exception as e:
+            last_err = str(e)
+
+    return [], last_err
 
 
 def terminate_ffmpeg(proc):
@@ -475,8 +494,10 @@ def register_viewer(request: Request):
         else (request.client.host if request.client else "Naməlum IP")
     )
     ua = request.headers.get("user-agent", "")
+    # Hər cihaz ayrı sayılsın (IP + User-Agent kombinasiyası)
+    session_key = f"{ip}|{ua[:80]}"
     with viewer_lock:
-        viewer_sessions[ip] = {
+        viewer_sessions[session_key] = {
             "ip": ip,
             "device": parse_device_info(ua),
             "raw_ua": ua,
@@ -488,14 +509,19 @@ def get_unique_viewers():
     now = time.time()
     with viewer_lock:
         expired = [
-            ip for ip, item in viewer_sessions.items() if now - item["last_seen"] > 45
+            k for k, item in viewer_sessions.items() if now - item["last_seen"] > 45
         ]
-        for ip in expired:
-            viewer_sessions.pop(ip, None)
+        for k in expired:
+            viewer_sessions.pop(k, None)
         return [
             {"ip": item["ip"], "device": item["device"], "raw_ua": item["raw_ua"]}
             for item in viewer_sessions.values()
         ]
+
+
+def get_device_summary(viewers):
+    counts = Counter(v["device"] for v in viewers)
+    return [{"device": dev, "count": cnt} for dev, cnt in counts.most_common()]
 
 
 def read_ffmpeg_stderr(p):
@@ -654,6 +680,7 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
 
         stream_urls, err = resolve_stream_urls(url)
         if not stream_urls:
+            state["last_ffmpeg_error"] = err
             state["current_url"] = f"⚠️ Açılmadı ({err}): {url}"
             time.sleep(3)
             return
@@ -1102,8 +1129,9 @@ def admin_panel():
   .gh-badge {{ font-size: 12px; color: #4ade80; font-weight: bold; margin-top: 6px; }}
   .viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
   .device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
-  .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
+  .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }}
   .device-row:last-child {{ border-bottom: none; }}
+  .badge-cnt {{ background: #38bdf8; color: #0f172a; font-weight: bold; padding: 2px 8px; border-radius: 10px; font-size: 12px; }}
   video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
   #cam_status, #upload_status, #logo_status, #pause_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
   input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; font-family: Arial, sans-serif; }}
@@ -1134,12 +1162,16 @@ def admin_panel():
 <div class="card">
   <span class="live-badge">● CANLI EFİR (7/24 + CANLI SAAT AKTİVDİR)</span>
   <div class="gh-badge">{gh_badge}</div>
-  <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
+  <div class="viewers">👁 Qoşulan Cihaz Sayı: <span id="viewer_count">{len(unique_now)}</span></div>
   <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
   <p style="word-break: break-all; font-size: 13px; color: #94a3b8;"><b>Hazırda gedir:</b> <span id="cur_url">{state["current_url"]}</span></p>
-  <p style="word-break: break-all; font-size: 12px; color: #f87171;"><b>FFmpeg Xəta:</b> <span id="ff_err">{state["last_ffmpeg_error"] or "Yoxdur"}</span></p>
+  <p style="word-break: break-all; font-size: 12px; color: #f87171;"><b>FFmpeg / YT Xəta:</b> <span id="ff_err">{state["last_ffmpeg_error"] or "Yoxdur"}</span></p>
   <div class="device-box">
-    <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Cihazlar:</b>
+    <b style="font-size: 13px; color: #38bdf8;">📊 Cihaz Növünə Görə Sayı:</b>
+    <div id="device_summary" style="margin-top: 6px;">Yüklənir...</div>
+  </div>
+  <div class="device-box">
+    <b style="font-size: 13px; color: #38bdf8;">📡 Hazırda Baxan Bütün Cihazlar:</b>
     <div id="devices_list" style="margin-top: 6px;">Yüklənir...</div>
   </div>
 </div>
@@ -1336,11 +1368,23 @@ async function updateStats() {{
     document.getElementById('efir_mode').innerText = data.rejim;
     document.getElementById('cur_url').innerText = data.hazirda_gedir;
     document.getElementById('ff_err').innerText = data.ffmpeg_xeta || 'Yoxdur';
+
+    const sumBox = document.getElementById('device_summary');
+    if (!data.cihaz_saylari || data.cihaz_saylari.length === 0) {{
+      sumBox.innerHTML = "<span style='color:#64748b; font-size:12px;'>Hazırda qoşulan cihaz yoxdur</span>";
+    }} else {{
+      sumBox.innerHTML = data.cihaz_saylari.map(s =>
+        `<div class="device-row"><span>${{s.device}}</span><span class="badge-cnt">${{s.count}} ədəd</span></div>`
+      ).join('');
+    }}
+
     const devBox = document.getElementById('devices_list');
     if (!data.cihazlar || data.cihazlar.length === 0) {{
       devBox.innerHTML = "<span style='color:#64748b; font-size:12px;'>Hazırda heç kim izləmir</span>";
     }} else {{
-      devBox.innerHTML = data.cihazlar.map((c, idx) => `<div class="device-row"><b>${{idx + 1}}. ${{c.device}}</b> (${{c.ip}})</div>`).join('');
+      devBox.innerHTML = data.cihazlar.map((c, idx) =>
+        `<div class="device-row"><span><b>${{idx + 1}}. ${{c.device}}</b></span><span style="color:#94a3b8; font-size:11px;">${{c.ip}}</span></div>`
+      ).join('');
     }}
   }} catch (e) {{}}
 }}
@@ -1422,6 +1466,7 @@ def stats():
     return {
         "status": "ORXAN TV CANLI",
         "izleyici_sayi": len(unique_viewers),
+        "cihaz_saylari": get_device_summary(unique_viewers),
         "cihazlar": unique_viewers,
         "qalereya_novbe": len(get_gallery_library_files()),
         "rejim": state["mode"],
