@@ -401,7 +401,6 @@ def resolve_stream_urls(url: str):
         cmd.append(url)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
-    # Əvvəlcə COOKIE-SİZ mobil/TV müştəriləri (YouTube formatları burada gizlətmir)
     attempts = [
         (False, "android_vr", ""),
         (False, "ios", ""),
@@ -433,18 +432,6 @@ def resolve_stream_urls(url: str):
             errors_seen.append(f"[{tag}] {msg}")
         except Exception as e:
             errors_seen.append(f"[{c_args or 'default'}] {str(e)[:70]}")
-
-    # Əgər heç biri açılmasa, YouTube-un bu video üçün verdiyi format siyahısını yoxla
-    try:
-        f_cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "-F", url]
-        if has_yt_cookies():
-            f_cmd.extend(["--cookies", COOKIES_FILE])
-        f_res = subprocess.run(f_cmd, capture_output=True, text=True, timeout=30)
-        f_out = (f_res.stdout or "").strip().splitlines()
-        if f_out:
-            errors_seen.append("FORMATLAR: " + " | ".join(f_out[-5:]))
-    except Exception:
-        pass
 
     return [], " || ".join(list(dict.fromkeys(errors_seen))[:3])
 
@@ -695,6 +682,66 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         state["last_ffmpeg_error"] = ""
         state["bytes_sent"] = 0
 
+        # Əgər YouTube linkidirsə: yt-dlp -> pipe:0 -> FFmpeg (403 Forbidden OLMUR!)
+        if not is_local_file(url) and is_youtube_url(url):
+            clear_hls_files()
+            extra_inputs, filter_args = build_ffmpeg_video_args(
+                1280, 720, audio_input_index=0
+            )
+            yt_cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "--no-check-certificates",
+                "--geo-bypass",
+                "-f", "b[height<=720]/b",
+                "--extractor-args", "youtube:player_client=android_vr,ios,android",
+                "-o", "-",
+                url,
+            ]
+            ff_cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-fflags", "+genpts+discardcorrupt",
+                "-re",
+                "-i", "pipe:0",
+            ]
+            ff_cmd.extend(extra_inputs)
+            ff_cmd.extend(filter_args)
+            ff_cmd.extend(build_hls_output_args())
+
+            yt_proc = None
+            ff_proc = None
+            try:
+                yt_proc = subprocess.Popen(
+                    yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+                ff_proc = subprocess.Popen(
+                    ff_cmd,
+                    stdin=yt_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                yt_proc.stdout.close()
+                state["process"] = ff_proc
+                threading.Thread(
+                    target=read_ffmpeg_stderr, args=(ff_proc,), daemon=True
+                ).start()
+                threading.Thread(
+                    target=read_ffmpeg_stderr, args=(yt_proc,), daemon=True
+                ).start()
+                ff_proc.wait()
+            except Exception as e:
+                state["last_ffmpeg_error"] = str(e)
+            finally:
+                terminate_ffmpeg(yt_proc)
+                if state.get("process") is ff_proc:
+                    state["process"] = None
+                time.sleep(0.5)
+            return
+
+        # Lokal qalereya videosu və ya birbaşa .m3u8 linki
         stream_urls, err = resolve_stream_urls(url)
         if not stream_urls:
             state["last_ffmpeg_error"] = err
@@ -710,30 +757,20 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         cmd = [
             "ffmpeg",
             "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "+genpts+discardcorrupt",
-            "-probesize",
-            "5000000",
-            "-analyzeduration",
-            "5000000",
+            "-loglevel", "error",
+            "-fflags", "+genpts+discardcorrupt",
+            "-probesize", "5000000",
+            "-analyzeduration", "5000000",
         ]
         for s_url in stream_urls:
             s_str = str(s_url)
             if s_str.startswith("http"):
-                cmd.extend(
-                    [
-                        "-user_agent",
-                        UA,
-                        "-reconnect",
-                        "1",
-                        "-reconnect_streamed",
-                        "1",
-                        "-reconnect_delay_max",
-                        "5",
-                    ]
-                )
+                cmd.extend([
+                    "-user_agent", UA,
+                    "-reconnect", "1",
+                    "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "5",
+                ])
             if ".m3u8" not in s_str.lower():
                 if start_sec > 1.0:
                     cmd.extend(["-ss", str(int(start_sec))])
