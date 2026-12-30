@@ -690,11 +690,13 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
             )
             yt_cmd = [
                 "yt-dlp",
+                "--quiet",
+                "--no-progress",
                 "--no-playlist",
                 "--no-warnings",
                 "--no-check-certificates",
                 "--geo-bypass",
-                "-f", "b[height<=720]/b",
+                "-f", "18/22/b[height<=720]/b",
                 "--extractor-args", "youtube:player_client=android_vr,ios,android",
                 "-o", "-",
                 url,
@@ -704,6 +706,8 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
                 "-hide_banner",
                 "-loglevel", "error",
                 "-fflags", "+genpts+discardcorrupt",
+                "-probesize", "10M",
+                "-analyzeduration", "10M",
                 "-re",
                 "-i", "pipe:0",
             ]
