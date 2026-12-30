@@ -1,4 +1,4 @@
 {
-  "enabled": true,
-  "show_seconds": true
+  "enabled": false,
+  "show_seconds": false
 }
