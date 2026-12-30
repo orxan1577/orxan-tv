@@ -396,7 +396,7 @@ def resolve_stream_urls(url: str):
         ]
         if use_cookies and has_yt_cookies():
             cmd.extend(["--cookies", COOKIES_FILE])
-        elif client_args:
+        if client_args:
             cmd.extend(["--extractor-args", f"youtube:player_client={client_args}"])
         cmd.append(url)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -404,13 +404,15 @@ def resolve_stream_urls(url: str):
     attempts = []
     if has_yt_cookies():
         attempts.append((True, ""))
+        attempts.append((True, "tv,mweb"))
+        attempts.append((True, "android,ios"))
     attempts.extend([
+        (False, "android_vr,tv"),
         (False, "tv_embedded,android"),
         (False, "android,ios,mweb"),
-        (False, "web"),
     ])
 
-    last_err = "Link çıxarılmadı"
+    errors_seen = []
     for use_ck, c_args in attempts:
         try:
             res = _run_ytdlp(use_ck, c_args)
@@ -421,15 +423,17 @@ def resolve_stream_urls(url: str):
             ]
             if lines:
                 return lines[:2], ""
-            err_lines = (res.stderr or "").strip().splitlines()
+            err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
             if err_lines:
-                last_err = err_lines[-1]
-            if "Sign in to confirm" in (res.stderr or "") or "bot" in (res.stderr or "").lower():
-                last_err = "YouTube bot bloku! Paneldən təzə Cookies əlavə edin."
+                tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}"
+                errors_seen.append(f"[{tag}] {err_lines[-1][:140]}")
         except Exception as e:
-            last_err = str(e)
+            errors_seen.append(str(e)[:140])
 
-    return [], last_err
+    # Real yt-dlp xətasını göstər ki, səbəbini dəqiq bilək
+    if errors_seen:
+        return [], errors_seen[0]
+    return [], "Link çıxarılmadı"
 
 
 def terminate_ffmpeg(proc):
@@ -1113,7 +1117,7 @@ def admin_panel():
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
     pause_badge = "✅ Fasilə şəkli yüklənib" if has_pause_image() else "ℹ️ Şəkil yüklənməyib (qara ekran görünəcək)"
-    cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib"
+    cookie_badge = f"✅ Cookies aktivdir ({os.path.getsize(COOKIES_FILE)} bayt)" if has_yt_cookies() else "⚠️ Cookies yüklənməyib"
     gh_badge = "✅ GitHub Yaddaşı Aktivdir" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı"
 
     html = f"""<!DOCTYPE html>
