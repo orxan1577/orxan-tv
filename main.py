@@ -390,7 +390,6 @@ def resolve_stream_urls(url: str):
             "--no-warnings",
             "--no-check-certificates",
             "--geo-bypass",
-            "--ignore-errors",
         ]
         if fmt:
             cmd.extend(["-f", fmt])
@@ -402,21 +401,20 @@ def resolve_stream_urls(url: str):
         cmd.append(url)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
-    # Əvvəlcə JS tələb etməyən mobil/TV müştəriləri ilə yoxla
-    attempts = []
-    if has_yt_cookies():
-        attempts.extend([
-            (True, "tv,mweb", "b/bv*+ba/best"),
-            (True, "android,ios", ""),
-            (True, "tv_embedded", ""),
-            (True, "", "bv*+ba/b"),
-        ])
-    attempts.extend([
+    # Əvvəlcə COOKIE-SİZ mobil/TV müştəriləri (YouTube formatları burada gizlətmir)
+    attempts = [
         (False, "android_vr", ""),
         (False, "ios", ""),
-        (False, "tv", ""),
         (False, "android", ""),
-    ])
+        (False, "tv", ""),
+        (False, "mweb", ""),
+    ]
+    if has_yt_cookies():
+        attempts.extend([
+            (True, "web", ""),
+            (True, "mweb", ""),
+            (True, "tv", ""),
+        ])
 
     errors_seen = []
     for use_ck, c_args, fmt in attempts:
@@ -431,16 +429,24 @@ def resolve_stream_urls(url: str):
                 return lines[:2], ""
             err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
             tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}"
-            msg = err_lines[-1][:110] if err_lines else "Boş cavab"
+            msg = err_lines[-1][:90] if err_lines else "Boş cavab"
             errors_seen.append(f"[{tag}] {msg}")
         except Exception as e:
-            errors_seen.append(f"[{c_args or 'default'}] {str(e)[:80]}")
+            errors_seen.append(f"[{c_args or 'default'}] {str(e)[:70]}")
 
-    # Hamısı uğursuz olsa, ilk 2 və sonuncu cəhdin real xətasını göstər
-    if errors_seen:
-        unique_errs = list(dict.fromkeys(errors_seen))
-        return [], " || ".join(unique_errs[:3])
-    return [], "Link çıxarılmadı"
+    # Əgər heç biri açılmasa, YouTube-un bu video üçün verdiyi format siyahısını yoxla
+    try:
+        f_cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "-F", url]
+        if has_yt_cookies():
+            f_cmd.extend(["--cookies", COOKIES_FILE])
+        f_res = subprocess.run(f_cmd, capture_output=True, text=True, timeout=30)
+        f_out = (f_res.stdout or "").strip().splitlines()
+        if f_out:
+            errors_seen.append("FORMATLAR: " + " | ".join(f_out[-5:]))
+    except Exception:
+        pass
+
+    return [], " || ".join(list(dict.fromkeys(errors_seen))[:3])
 
 
 def terminate_ffmpeg(proc):
