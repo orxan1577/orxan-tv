@@ -690,17 +690,19 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
             )
             yt_cmd = [
                 "yt-dlp",
-                "--quiet",
-                "--no-progress",
                 "--no-playlist",
                 "--no-warnings",
                 "--no-check-certificates",
                 "--geo-bypass",
-                "-f", "18/22/b[height<=720]/b",
+                "-f", "b[height<=720]/b/best",
                 "--extractor-args", "youtube:player_client=android_vr,ios,android",
                 "-o", "-",
                 url,
             ]
+            if has_yt_cookies():
+                yt_cmd.insert(1, COOKIES_FILE)
+                yt_cmd.insert(1, "--cookies")
+
             ff_cmd = [
                 "ffmpeg",
                 "-hide_banner",
