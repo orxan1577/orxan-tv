@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -10,36 +9,45 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 from collections import deque
 from urllib.parse import unquote
-
 from fastapi import FastAPI, Body, Request
 from fastapi.responses import (
-    StreamingResponse, HTMLResponse, Response, FileResponse,
-    RedirectResponse
+    StreamingResponse,
+    HTMLResponse,
+    Response,
+    FileResponse,
+    RedirectResponse,
 )
+
+# Bakı saatı (FFmpeg canlı saatı üçün)
+os.environ["TZ"] = "Asia/Baku"
+try:
+    time.tzset()
+except Exception:
+    pass
 
 app = FastAPI()
 
 # =========================================================
 # ORXAN TV SETTINGS
 # =========================================================
-
 GITHUB_REPO = "orxan1577/orxan-tv"
 GITHUB_BRANCH = "main"
-
 PLAYLIST_FILE = "videos.json"
 TICKER_FILE = "ticker.txt"
 LOGO_IMAGE_FILE = "channel_logo.png"
+PAUSE_IMAGE_FILE = "pause_image.png"
 EPG_FILE = "epg.json"
 STATE_FILE = "player_state.json"
 COOKIES_FILE = "yt_cookies.txt"
 LIVE_SOURCE_FILE = "live_source.json"
 
-GALLERY_QUEUE_DIR = "/tmp/gallery_queue"
+# Qalereya videoları artıq silinmir, daimi qovluqda qalır
+GALLERY_LIBRARY_DIR = os.path.abspath("gallery_library")
 HLS_DIR = "/tmp/orxan_hls"
 HLS_PLAYLIST = os.path.join(HLS_DIR, "index.m3u8")
 HLS_SEGMENT_PATTERN = os.path.join(HLS_DIR, "seg_%06d.ts")
 
-os.makedirs(GALLERY_QUEUE_DIR, exist_ok=True)
+os.makedirs(GALLERY_LIBRARY_DIR, exist_ok=True)
 os.makedirs(HLS_DIR, exist_ok=True)
 
 DEFAULT_TICKER = (
@@ -50,7 +58,7 @@ DEFAULT_TICKER = (
 DEFAULT_EPG = {
     "title": "ORXAN TV — Canlı Yayım",
     "desc": "24/7 fasiləsiz musiqi, meyxana, maraqlı videolar və canlı efir. Reklam və əlaqə: 050 893 24 36",
-    "auto_video": True
+    "auto_video": True,
 }
 
 DEFAULT_VIDEOS = [
@@ -74,9 +82,8 @@ UA = (
 )
 
 # =========================================================
-# LOCKS AND VIEWERS
+# LOCKS AND STATE
 # =========================================================
-
 github_sync_lock = threading.Lock()
 viewer_lock = threading.Lock()
 cam_lock = threading.Lock()
@@ -90,7 +97,8 @@ state = {
     "override_url": None,
     "override_label": None,
     "live_source_url": "",
-    "playing_gallery": False,
+    "paused": False,
+    "priority_queue": deque(),
     "camera_live": False,
     "cam_last_ping": 0.0,
     "process": None,
@@ -98,13 +106,12 @@ state = {
     "last_ffmpeg_error": "",
     "bytes_sent": 0,
     "current_index": 0,
-    "current_elapsed": 0.0
+    "current_elapsed": 0.0,
 }
 
 # =========================================================
 # GITHUB SYNC
 # =========================================================
-
 def get_github_token() -> str:
     return (os.environ.get("GITHUB_TOKEN") or "").strip()
 
@@ -113,43 +120,37 @@ def _github_upsert_worker(repo_path: str, raw_bytes: bytes, commit_msg: str):
     token = get_github_token()
     if not token:
         return
-
     with github_sync_lock:
         api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
         headers = {
             "Authorization": f"token {token}",
             "Accept": "application/vnd.github.v3+json",
             "User-Agent": "ORXAN-TV-Panel",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
-
         sha = None
         try:
             req_get = urllib.request.Request(
-                f"{api_url}?ref={GITHUB_BRANCH}",
-                headers=headers,
-                method="GET"
+                f"{api_url}?ref={GITHUB_BRANCH}", headers=headers, method="GET"
             )
             with urllib.request.urlopen(req_get, timeout=15) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
                 sha = info.get("sha")
         except Exception:
             sha = None
-
         payload = {
             "message": commit_msg,
             "content": base64.b64encode(raw_bytes).decode("ascii"),
-            "branch": GITHUB_BRANCH
+            "branch": GITHUB_BRANCH,
         }
         if sha:
             payload["sha"] = sha
-
         try:
             req_put = urllib.request.Request(
                 api_url,
                 data=json.dumps(payload).encode("utf-8"),
                 headers=headers,
-                method="PUT"
+                method="PUT",
             )
             with urllib.request.urlopen(req_put, timeout=20):
                 pass
@@ -161,37 +162,33 @@ def _github_delete_worker(repo_path: str, commit_msg: str):
     token = get_github_token()
     if not token:
         return
-
     with github_sync_lock:
         api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
         headers = {
             "Authorization": f"token {token}",
             "Accept": "application/vnd.github.v3+json",
             "User-Agent": "ORXAN-TV-Panel",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
         try:
             req_get = urllib.request.Request(
-                f"{api_url}?ref={GITHUB_BRANCH}",
-                headers=headers,
-                method="GET"
+                f"{api_url}?ref={GITHUB_BRANCH}", headers=headers, method="GET"
             )
             with urllib.request.urlopen(req_get, timeout=15) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
-            sha = info.get("sha")
+                sha = info.get("sha")
             if not sha:
                 return
-
             payload = {
                 "message": commit_msg,
                 "sha": sha,
-                "branch": GITHUB_BRANCH
+                "branch": GITHUB_BRANCH,
             }
             req_del = urllib.request.Request(
                 api_url,
                 data=json.dumps(payload).encode("utf-8"),
                 headers=headers,
-                method="DELETE"
+                method="DELETE",
             )
             with urllib.request.urlopen(req_del, timeout=20):
                 pass
@@ -204,7 +201,7 @@ def sync_file_to_github(repo_path: str, raw_bytes: bytes, commit_msg: str):
         threading.Thread(
             target=_github_upsert_worker,
             args=(repo_path, raw_bytes, commit_msg),
-            daemon=True
+            daemon=True,
         ).start()
 
 
@@ -213,14 +210,13 @@ def delete_file_from_github(repo_path: str, commit_msg: str):
         threading.Thread(
             target=_github_delete_worker,
             args=(repo_path, commit_msg),
-            daemon=True
+            daemon=True,
         ).start()
 
 
 # =========================================================
-# FILE STORAGE (QALDIĞI SANİYƏNİ DƏ SAXLAYIR)
+# FILE STORAGE
 # =========================================================
-
 def load_live_source() -> str:
     if os.path.exists(LIVE_SOURCE_FILE):
         try:
@@ -236,7 +232,7 @@ def save_live_source(url: str, sync_gh=True):
     raw = json.dumps(
         {"url": url.strip(), "updated_at": time.time()},
         ensure_ascii=False,
-        indent=2
+        indent=2,
     ).encode("utf-8")
     with open(LIVE_SOURCE_FILE, "wb") as f:
         f.write(raw)
@@ -258,11 +254,14 @@ def load_saved_state():
 def save_current_state(idx: int, elapsed: float = 0.0):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({
-                "index": idx,
-                "elapsed": round(max(0.0, elapsed), 1),
-                "updated_at": time.time()
-            }, f)
+            json.dump(
+                {
+                    "index": idx,
+                    "elapsed": round(max(0.0, elapsed), 1),
+                    "updated_at": time.time(),
+                },
+                f,
+            )
     except Exception:
         pass
 
@@ -276,7 +275,7 @@ def load_epg() -> dict:
                     return {
                         "title": data.get("title", DEFAULT_EPG["title"]),
                         "desc": data.get("desc", DEFAULT_EPG["desc"]),
-                        "auto_video": bool(data.get("auto_video", True))
+                        "auto_video": bool(data.get("auto_video", True)),
                     }
         except Exception:
             pass
@@ -343,18 +342,18 @@ state["live_source_url"] = load_live_source()
 # =========================================================
 # HELPERS
 # =========================================================
-
-def get_gallery_queue():
-    files = sorted(glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*.mp4")))
+def get_gallery_library_files():
+    files = sorted(glob.glob(os.path.join(GALLERY_LIBRARY_DIR, "*.mp4")))
     return [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
 
 
-def clear_gallery_queue():
-    for f in glob.glob(os.path.join(GALLERY_QUEUE_DIR, "*")):
-        try:
-            os.remove(f)
-        except Exception:
-            pass
+def get_full_playlist():
+    """Həm VIDEOS siyahısını, həm də daimi qalereya videolarını birləşdirir."""
+    combined = list(VIDEOS)
+    for gf in get_gallery_library_files():
+        if gf not in combined:
+            combined.append(gf)
+    return combined
 
 
 def clear_hls_files():
@@ -372,6 +371,10 @@ def is_youtube_url(url: str) -> bool:
     return ("youtube.com/" in u) or ("youtu.be/" in u)
 
 
+def is_local_file(path: str) -> bool:
+    return bool(path) and os.path.isfile(path)
+
+
 def has_yt_cookies() -> bool:
     return os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 10
 
@@ -380,27 +383,33 @@ def has_logo_image() -> bool:
     return os.path.exists(LOGO_IMAGE_FILE) and os.path.getsize(LOGO_IMAGE_FILE) > 0
 
 
-def resolve_stream_urls(url: str):
-    if not is_youtube_url(url):
-        return [url], ""
+def has_pause_image() -> bool:
+    return os.path.exists(PAUSE_IMAGE_FILE) and os.path.getsize(PAUSE_IMAGE_FILE) > 0
 
+
+def resolve_stream_urls(url: str):
+    if is_local_file(url) or not is_youtube_url(url):
+        return [url], ""
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--no-warnings",
         "-f",
         "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-        "-g"
+        "-g",
     ]
     if has_yt_cookies():
         cmd.extend(["--cookies", COOKIES_FILE])
     else:
         cmd.extend(["--extractor-args", "youtube:player_client=android,ios,web"])
     cmd.append(url)
-
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        lines = [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("http")]
+        lines = [
+            line.strip()
+            for line in res.stdout.splitlines()
+            if line.strip().startswith("http")
+        ]
         if lines:
             return lines[:2], ""
         err_msg = (res.stderr or "").strip().splitlines()
@@ -479,14 +488,16 @@ def register_viewer(request: Request):
             "ip": ip,
             "device": parse_device_info(ua),
             "raw_ua": ua,
-            "last_seen": time.time()
+            "last_seen": time.time(),
         }
 
 
 def get_unique_viewers():
     now = time.time()
     with viewer_lock:
-        expired = [ip for ip, item in viewer_sessions.items() if now - item["last_seen"] > 45]
+        expired = [
+            ip for ip, item in viewer_sessions.items() if now - item["last_seen"] > 45
+        ]
         for ip in expired:
             viewer_sessions.pop(ip, None)
         return [
@@ -508,13 +519,19 @@ def read_ffmpeg_stderr(p):
 
 
 # =========================================================
-# VIDEO FILTERS (HD 1280x720)
+# VIDEO FILTERS (HD 1280x720 + CANLI SAAT AŞAĞI SOLDA)
 # =========================================================
-
 def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
     use_logo = has_logo_image()
     use_ticker = bool(CURRENT_TICKER.strip())
     logo_idx = audio_input_index + 1
+
+    # Aşağı solda canlı saat (24 saatlıq format)
+    clock_filter = (
+        "drawtext=text='%{localtime\\:%H\\:%M\\:%S}':"
+        "fontcolor=white:fontsize=30:box=1:boxcolor=black@0.65:boxborderw=8:"
+        "x=18:y=h-104"
+    )
 
     if use_logo:
         v_chain = f"[0:v]scale={width}:{height}:flags=lanczos,format=yuv420p"
@@ -524,7 +541,7 @@ def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
                 f"drawtext=textfile={TICKER_FILE}:reload=1:fontcolor=white:fontsize=32:"
                 f"y=h-42:x=w-mod(t*130\\,w+tw)"
             )
-        v_chain += "[bg];"
+        v_chain += f",{clock_filter}[bg];"
         logo_chain = (
             f"[{logo_idx}:v]crop=in_w:min(in_h\\,in_w*0.52),scale=220:-1,format=rgba,"
             "colorkey=black:0.18:0.12[lg];"
@@ -532,12 +549,20 @@ def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
         )
         return (
             ["-i", LOGO_IMAGE_FILE],
-            ["-filter_complex", v_chain + logo_chain, "-map", "[outv]", "-map", f"{audio_input_index}:a?"]
+            [
+                "-filter_complex",
+                v_chain + logo_chain,
+                "-map",
+                "[outv]",
+                "-map",
+                f"{audio_input_index}:a?",
+            ],
         )
 
     filters = [
         f"scale={width}:{height}:flags=lanczos,format=yuv420p",
-        "drawtext=text='OmTv':fontcolor=white:fontsize=38:box=1:boxcolor=black@0.55:boxborderw=10:x=w-tw-18:y=14"
+        "drawtext=text='OmTv':fontcolor=white:fontsize=38:box=1:boxcolor=black@0.55:boxborderw=10:x=w-tw-18:y=14",
+        clock_filter,
     ]
     if use_ticker:
         filters.append(
@@ -552,9 +577,8 @@ def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
 
 
 # =========================================================
-# HLS PRODUCER (4 SANİYƏ — HD 720p KEYFİYYƏT)
+# HLS PRODUCER (4 SANİYƏ — HD 720p)
 # =========================================================
-
 def build_hls_output_args():
     return [
         "-c:v", "libx264",
@@ -583,7 +607,7 @@ def build_hls_output_args():
         "-hls_flags", "delete_segments+omit_endlist+independent_segments",
         "-hls_base_url", "/hls/",
         "-hls_segment_filename", HLS_SEGMENT_PATTERN,
-        HLS_PLAYLIST
+        HLS_PLAYLIST,
     ]
 
 
@@ -594,6 +618,42 @@ def track_elapsed_worker(proc, idx, start_offset):
         state["current_elapsed"] = elapsed
         save_current_state(idx, elapsed)
         time.sleep(5)
+
+
+def play_pause_screen():
+    """Fasilə zamanı ekranda şəkil + canlı saat + qaçan yazı saxlayır."""
+    with producer_lock:
+        state["mode"] = "⏸️ EFİR FASİLƏDƏDİR (ŞƏKİL AKTİVDİR)"
+        state["current_url"] = "Fasilə şəkli" if has_pause_image() else "Fasilə ekranı (Qara)"
+        state["last_ffmpeg_error"] = ""
+        clear_hls_files()
+
+        extra_inputs, filter_args = build_ffmpeg_video_args(1280, 720, audio_input_index=1)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+
+        if has_pause_image():
+            cmd.extend(["-loop", "1", "-framerate", "25", "-re", "-i", PAUSE_IMAGE_FILE])
+        else:
+            cmd.extend(["-f", "lavfi", "-re", "-i", "color=c=black:s=1280x720:r=25"])
+
+        # Səssiz audio axını ki, IPTV pleyerlər donmasın
+        cmd.extend(["-f", "lavfi", "-re", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+        cmd.extend(extra_inputs)
+        cmd.extend(filter_args)
+        cmd.extend(build_hls_output_args())
+
+        p = None
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            state["process"] = p
+            threading.Thread(target=read_ffmpeg_stderr, args=(p,), daemon=True).start()
+            p.wait()
+        except Exception as e:
+            state["last_ffmpeg_error"] = str(e)
+        finally:
+            if state.get("process") is p:
+                state["process"] = None
+            time.sleep(0.5)
 
 
 def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
@@ -609,27 +669,37 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
             return
 
         clear_hls_files()
-
         audio_idx = 1 if len(stream_urls) > 1 else 0
-        extra_inputs, filter_args = build_ffmpeg_video_args(1280, 720, audio_input_index=audio_idx)
-
+        extra_inputs, filter_args = build_ffmpeg_video_args(
+            1280, 720, audio_input_index=audio_idx
+        )
         cmd = [
             "ffmpeg",
             "-hide_banner",
-            "-loglevel", "error",
-            "-fflags", "+genpts+discardcorrupt",
-            "-probesize", "5000000",
-            "-analyzeduration", "5000000"
+            "-loglevel",
+            "error",
+            "-fflags",
+            "+genpts+discardcorrupt",
+            "-probesize",
+            "5000000",
+            "-analyzeduration",
+            "5000000",
         ]
         for s_url in stream_urls:
             s_str = str(s_url)
             if s_str.startswith("http"):
-                cmd.extend([
-                    "-user_agent", UA,
-                    "-reconnect", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5"
-                ])
+                cmd.extend(
+                    [
+                        "-user_agent",
+                        UA,
+                        "-reconnect",
+                        "1",
+                        "-reconnect_streamed",
+                        "1",
+                        "-reconnect_delay_max",
+                        "5",
+                    ]
+                )
             if ".m3u8" not in s_str.lower():
                 if start_sec > 1.0:
                     cmd.extend(["-ss", str(int(start_sec))])
@@ -649,7 +719,7 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
                 threading.Thread(
                     target=track_elapsed_worker,
                     args=(p, track_idx, start_sec),
-                    daemon=True
+                    daemon=True,
                 ).start()
             p.wait()
         except Exception as e:
@@ -657,34 +727,32 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         finally:
             if state.get("process") is p:
                 state["process"] = None
-        time.sleep(1)
+            time.sleep(1)
 
 
 # =========================================================
 # CAMERA
 # =========================================================
-
 def stop_camera_internal():
     with cam_lock:
         state["camera_live"] = False
         cp = state["cam_process"]
         state["cam_process"] = None
-        if cp:
-            try:
-                if cp.stdin and not cp.stdin.closed:
-                    cp.stdin.close()
-            except Exception:
-                pass
-            try:
-                cp.wait(timeout=4)
-            except Exception:
-                terminate_ffmpeg(cp)
+    if cp:
+        try:
+            if cp.stdin and not cp.stdin.closed:
+                cp.stdin.close()
+        except Exception:
+            pass
+        try:
+            cp.wait(timeout=4)
+        except Exception:
+            terminate_ffmpeg(cp)
 
 
 # =========================================================
 # BROADCAST LOOP
 # =========================================================
-
 def broadcast_loop():
     idx, resume_sec = load_saved_state()
     first_boot = True
@@ -696,24 +764,24 @@ def broadcast_loop():
                     stop_camera_internal()
                 else:
                     time.sleep(0.2)
-                    continue
-
-            q_files = get_gallery_queue()
-            if q_files:
-                next_file = q_files[0]
-                remaining = len(q_files)
-                orig_name = os.path.basename(next_file).split("_", 1)[-1]
-                state["playing_gallery"] = True
-                state["mode"] = f"📱 QALEREYA YAYIMI (Növbədə {remaining} video qalıb)"
-                play_single_video(next_file, f"📱 Qalereya Videosu: {orig_name}")
-                state["playing_gallery"] = False
-                try:
-                    if os.path.exists(next_file):
-                        os.remove(next_file)
-                except Exception:
-                    pass
                 continue
 
+            # 1. Efir fasilədədirsə şəkli ekranda saxla
+            if state["paused"]:
+                play_pause_screen()
+                continue
+
+            # 2. Yeni əlavə olunan video varsa BİRİNCİ onu yayımla
+            if state["priority_queue"]:
+                next_file = state["priority_queue"].popleft()
+                if os.path.exists(next_file):
+                    orig_name = os.path.basename(next_file).split("_", 1)[-1]
+                    state["mode"] = f"🆕 YENİ VİDEO EFİRDƏDİR (Növbədə {len(state['priority_queue'])})"
+                    play_single_video(next_file, f"📱 Yeni Video: {orig_name}")
+                    # Video silinmir, daimi qalereya siyahısında qalır!
+                continue
+
+            # 3. Xüsusi canlı yayım linki
             if state.get("live_source_url"):
                 live_url = state["live_source_url"]
                 state["mode"] = "📡 CANLI YAYIM (AVTOMATİK 24/7)"
@@ -730,13 +798,15 @@ def broadcast_loop():
                 play_single_video(special_url, special_label)
                 continue
 
-            if not VIDEOS:
-                state["mode"] = "SIYAHI BOSDUR (LINK ELAVE EDIN)"
+            # 4. 7/24 Avtomatik Siyahı (Linklər + Yaddaşdakı bütün qalereya videoları)
+            playlist = get_full_playlist()
+            if not playlist:
+                state["mode"] = "SIYAHI BOSDUR (LINK VƏ YA VİDEO ƏLAVƏ EDİN)"
                 state["current_url"] = "-"
                 time.sleep(1)
                 continue
 
-            if idx >= len(VIDEOS):
+            if idx >= len(playlist):
                 idx = 0
                 resume_sec = 0.0
 
@@ -748,19 +818,26 @@ def broadcast_loop():
             state["current_elapsed"] = start_at
             save_current_state(idx, start_at)
 
-            state["mode"] = f"AVTOMATIK 24/7 EFIR ({idx + 1}/{len(VIDEOS)})"
-            url = VIDEOS[idx]
-            play_single_video(url, start_sec=start_at, track_idx=idx)
+            url = playlist[idx]
+            label = (
+                f"📱 Qalereya: {os.path.basename(url).split('_', 1)[-1]}"
+                if is_local_file(url)
+                else url
+            )
+            state["mode"] = f"AVTOMATIK 24/7 EFIR ({idx + 1}/{len(playlist)})"
+            play_single_video(url, display_label=label, start_sec=start_at, track_idx=idx)
 
             if (
-                not state["override_url"]
+                not state["paused"]
+                and not state["priority_queue"]
+                and not state["override_url"]
                 and not state.get("live_source_url")
                 and not state["camera_live"]
-                and not get_gallery_queue()
-                and VIDEOS
             ):
-                idx = (idx + 1) % len(VIDEOS)
-                save_current_state(idx, 0.0)
+                playlist_after = get_full_playlist()
+                if playlist_after:
+                    idx = (idx + 1) % len(playlist_after)
+                    save_current_state(idx, 0.0)
         except Exception as e:
             state["last_ffmpeg_error"] = str(e)
             time.sleep(2)
@@ -774,54 +851,84 @@ def start_broadcast():
 # =========================================================
 # EPG
 # =========================================================
-
 @app.get("/epg.xml")
 def get_epg_xml():
     az_tz = timezone(timedelta(hours=4))
     now = datetime.now(az_tz)
     hour_start = now.replace(minute=0, second=0, microsecond=0)
-
     title_text = CURRENT_EPG.get("title", "ORXAN TV — Canlı Yayım")
     desc_text = CURRENT_EPG.get("desc", "")
-
     if state["camera_live"]:
         title_text = f"🔴 CANLI YAYIM: {title_text}"
         desc_text = f"Hazırda telefon kamerasından canlı efir gedir. {desc_text}"
+    elif state["paused"]:
+        title_text = f"⏸️ FASİLƏ: {title_text}"
     elif CURRENT_EPG.get("auto_video", True) and state["current_url"]:
-        cur_name = state["current_url"].split("/")[-1] if "/" in state["current_url"] else state["current_url"]
+        cur_name = (
+            state["current_url"].split("/")[-1]
+            if "/" in state["current_url"]
+            else state["current_url"]
+        )
         desc_text = f"{desc_text} | Efirdə: {cur_name} ({state['mode']})"
-
     safe_title = xml_escape(title_text)
     safe_desc = xml_escape(desc_text)
     programmes_xml = ""
-
     for h in range(-2, 24):
         p_start = hour_start + timedelta(hours=h)
         p_stop = p_start + timedelta(hours=1)
         start_str = p_start.strftime("%Y%m%d%H%M%S %z")
         stop_str = p_stop.strftime("%Y%m%d%H%M%S %z")
         programmes_xml += (
-            f'  <programme start="{start_str}" stop="{stop_str}" channel="orxantv">\n'
-            f'    <title lang="az">{safe_title}</title>\n'
-            f'    <desc lang="az">{safe_desc}</desc>\n'
-            f'  </programme>\n'
+            f' <programme start="{start_str}" stop="{stop_str}" channel="orxantv">\n'
+            f' <title lang="az">{safe_title}</title>\n'
+            f' <desc lang="az">{safe_desc}</desc>\n'
+            f" </programme>\n"
         )
-
     xml_content = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<tv generator-info-name="ORXAN TV EPG">\n'
-        '  <channel id="orxantv">\n'
-        '    <display-name lang="az">ORXAN TV</display-name>\n'
-        '    <display-name lang="az">OmTv</display-name>\n'
-        '  </channel>\n'
-        f'{programmes_xml}</tv>'
+        ' <channel id="orxantv">\n'
+        ' <display-name lang="az">ORXAN TV</display-name>\n'
+        ' <display-name lang="az">OmTv</display-name>\n'
+        " </channel>\n"
+        f"{programmes_xml}</tv>"
     )
     return Response(content=xml_content, media_type="application/xml; charset=utf-8")
 
 
 # =========================================================
-# LOGO / GALLERY / CAMERA APIs
+# PAUSE / LOGO / GALLERY / CAMERA APIs
 # =========================================================
+@app.post("/api/upload_pause_image")
+async def api_upload_pause_image(request: Request):
+    try:
+        data = await request.body()
+        if not data:
+            return {"ok": False, "error": "Şəkil boşdur"}
+        with open(PAUSE_IMAGE_FILE, "wb") as f:
+            f.write(data)
+        sync_file_to_github(PAUSE_IMAGE_FILE, data, "Upload pause image from admin panel")
+        if state["paused"]:
+            terminate_ffmpeg(state.get("process"))
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/pause")
+def api_pause():
+    stop_camera_internal()
+    state["paused"] = True
+    terminate_ffmpeg(state.get("process"))
+    return {"ok": True}
+
+
+@app.post("/api/resume")
+def api_resume():
+    state["paused"] = False
+    terminate_ffmpeg(state.get("process"))
+    return {"ok": True}
+
 
 @app.post("/api/upload_logo")
 async def api_upload_logo(request: Request):
@@ -858,8 +965,8 @@ async def api_upload_play(request: Request):
         if not safe_name.lower().endswith(".mp4"):
             safe_name += ".mp4"
         ts = int(time.time() * 1000)
-        temp_part = os.path.join(GALLERY_QUEUE_DIR, f"{ts}_{safe_name}.part")
-        final_path = os.path.join(GALLERY_QUEUE_DIR, f"{ts}_{safe_name}")
+        temp_part = os.path.join(GALLERY_LIBRARY_DIR, f"{ts}_{safe_name}.part")
+        final_path = os.path.join(GALLERY_LIBRARY_DIR, f"{ts}_{safe_name}")
         with open(temp_part, "wb") as f:
             async for chunk in request.stream():
                 if chunk:
@@ -867,9 +974,11 @@ async def api_upload_play(request: Request):
         if os.path.exists(temp_part) and os.path.getsize(temp_part) > 0:
             os.replace(temp_part, final_path)
             stop_camera_internal()
-            if not state["playing_gallery"]:
-                terminate_ffmpeg(state.get("process"))
-            return {"ok": True, "queue_count": len(get_gallery_queue())}
+            state["paused"] = False
+            # Yeni video əvvəl efirə gedir (priority queue)
+            state["priority_queue"].append(final_path)
+            terminate_ffmpeg(state.get("process"))
+            return {"ok": True, "library_count": len(get_gallery_library_files())}
         else:
             if os.path.exists(temp_part):
                 os.remove(temp_part)
@@ -878,36 +987,51 @@ async def api_upload_play(request: Request):
         return {"ok": False, "error": str(e)}
 
 
+@app.post("/api/delete_gallery")
+def api_delete_gallery(data: dict = Body(...)):
+    filename = str(data.get("filename", "")).strip()
+    if "/" in filename or "\\" in filename or not filename:
+        return {"ok": False}
+    target = os.path.join(GALLERY_LIBRARY_DIR, filename)
+    if os.path.exists(target):
+        try:
+            os.remove(target)
+            if state["current_url"].endswith(filename.split("_", 1)[-1]):
+                terminate_ffmpeg(state.get("process"))
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+    return {"ok": False}
+
+
 @app.post("/api/cam_start")
 def api_cam_start():
     stop_camera_internal()
+    state["paused"] = False
     terminate_ffmpeg(state.get("process"))
     state["process"] = None
     clear_hls_files()
-
     state["camera_live"] = True
     state["cam_last_ping"] = time.time()
     state["mode"] = "🔴 CANLI KAMERA YAYIMI (TELEFON)"
     state["current_url"] = "Telefon Kamerası (Canlı Efir)"
-
     extra_inputs, filter_args = build_ffmpeg_video_args(1280, 720, audio_input_index=0)
     cmd = [
         "ffmpeg",
         "-hide_banner",
-        "-loglevel", "error",
-        "-fflags", "+genpts+discardcorrupt",
-        "-i", "pipe:0"
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+genpts+discardcorrupt",
+        "-i",
+        "pipe:0",
     ]
     cmd.extend(extra_inputs)
     cmd.extend(filter_args)
     cmd.extend(build_hls_output_args())
-
     try:
         cam_proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
         )
         state["cam_process"] = cam_proc
         threading.Thread(target=read_ffmpeg_stderr, args=(cam_proc,), daemon=True).start()
@@ -946,7 +1070,6 @@ def api_cam_stop():
 # =========================================================
 # ADMIN PANEL
 # =========================================================
-
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel():
     playlist_rows = ""
@@ -963,21 +1086,37 @@ def admin_panel():
             <button type="button" class="btn-icon btn-play" onclick="playUrl('{v}')" title="İndi Efirə Ver">▶</button>
             <button type="button" class="btn-icon btn-del" onclick="deleteVideo({i})" title="Siyahıdan Sil">🗑</button>
           </div>
-        </div>
-        """
+        </div>"""
     if not playlist_rows:
-        playlist_rows = "<p style='color:#94a3b8;'>Siyahıda heç bir video yoxdur. Aşağıdan yeni link əlavə edin.</p>"
+        playlist_rows = "<p style='color:#94a3b8;'>Siyahıda heç bir link yoxdur.</p>"
+
+    gallery_files = get_gallery_library_files()
+    gallery_rows = ""
+    for i, gf in enumerate(gallery_files):
+        fname = os.path.basename(gf)
+        display_name = fname.split("_", 1)[-1]
+        gallery_rows += f"""
+        <div class="list-item">
+          <div class="list-info">
+            <b>{i + 1}. 📱 {display_name}</b>
+          </div>
+          <div class="list-actions">
+            <button type="button" class="btn-icon btn-del" onclick="deleteGallery('{fname}')" title="Sil">🗑</button>
+          </div>
+        </div>"""
+    if not gallery_rows:
+        gallery_rows = "<p style='color:#94a3b8; font-size:12px;'>Yaddaşda qalereya videosu yoxdur.</p>"
 
     unique_now = get_unique_viewers()
-    safe_ticker_html = CURRENT_TICKER.replace('"', '&quot;')
-    safe_epg_title = CURRENT_EPG.get("title", "").replace('"', '&quot;')
+    safe_ticker_html = CURRENT_TICKER.replace('"', "&quot;")
+    safe_epg_title = CURRENT_EPG.get("title", "").replace('"', "&quot;")
     safe_epg_desc = CURRENT_EPG.get("desc", "").replace("<", "&lt;").replace(">", "&gt;")
-    safe_live_url = (state.get("live_source_url") or "").replace('"', '&quot;')
+    safe_live_url = (state.get("live_source_url") or "").replace('"', "&quot;")
     auto_chk = "checked" if CURRENT_EPG.get("auto_video", True) else ""
     logo_badge = "✅ Şəkil loqo aktivdir" if has_logo_image() else "ℹ️ Hazırda sadə yazı loqosu aktivdir"
-    cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib (YouTube bloklasa əlavə edin)"
-    gh_badge = "✅ GitHub Yaddaşı Aktivdir (Silinməyəcək)" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı"
-    q_count = len(get_gallery_queue())
+    pause_badge = "✅ Fasilə şəkli yüklənib" if has_pause_image() else "ℹ️ Şəkil yüklənməyib (qara ekran görünəcək)"
+    cookie_badge = "✅ Cookies aktivdir" if has_yt_cookies() else "⚠️ Cookies yüklənməyib"
+    gh_badge = "✅ GitHub Yaddaşı Aktivdir" if get_github_token() else "⚠️ GITHUB_TOKEN tapılmadı"
 
     html = f"""<!DOCTYPE html>
 <html lang="az">
@@ -986,43 +1125,47 @@ def admin_panel():
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>OmTv - Efir İdarəetməsi</title>
 <style>
-body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; max-width: 620px; margin: auto; }}
-.card {{ background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155; }}
-.live-badge {{ background: #ef4444; color: white; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 13px; }}
-.gh-badge {{ font-size: 12px; color: #4ade80; font-weight: bold; margin-top: 6px; }}
-.viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
-.device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
-.device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
-.device-row:last-child {{ border-bottom: none; }}
-.device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
-video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
-#cam_status, #upload_status, #logo_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
-input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; font-family: Arial, sans-serif; }}
-.btn-epg {{ width: 100%; padding: 13px; background: #10b981; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-logo {{ width: 100%; padding: 13px; background: #06b6d4; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-logo-del {{ width: 100%; padding: 10px; background: #475569; color: white; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
-.btn-ticker {{ width: 100%; padding: 13px; background: #eab308; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-cam-start {{ width: 100%; padding: 13px; background: #ef4444; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-cam-stop {{ width: 100%; padding: 13px; background: #64748b; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; display: none; margin-top: 8px; }}
-.btn-gallery {{ width: 100%; padding: 13px; background: #a855f7; color: white; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-live {{ width: 100%; padding: 13px; background: #22c55e; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-add {{ width: 100%; padding: 13px; background: #38bdf8; color: black; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; }}
-.btn-auto {{ width: 100%; padding: 11px; background: #f59e0b; color: black; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 8px; }}
-.list-item {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #334155; gap: 10px; }}
-.list-info {{ overflow: hidden; }}
-.list-url {{ font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 310px; }}
-.list-actions {{ display: flex; gap: 6px; flex-shrink: 0; }}
-.btn-icon {{ padding: 8px 12px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }}
-.btn-play {{ background: #22c55e; color: black; }}
-.btn-del {{ background: #ef4444; color: white; }}
-.progress-wrap {{ width: 100%; background: #0f172a; border-radius: 8px; overflow: hidden; height: 12px; margin-top: 8px; display: none; border: 1px solid #475569; }}
-.progress-bar {{ height: 100%; width: 0%; background: #a855f7; transition: width 0.2s; }}
+  body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; max-width: 620px; margin: auto; }}
+  .card {{ background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155; }}
+  .live-badge {{ background: #ef4444; color: white; padding: 4px 10px; border-radius: 6px; font-weight: bold; font-size: 13px; }}
+  .gh-badge {{ font-size: 12px; color: #4ade80; font-weight: bold; margin-top: 6px; }}
+  .viewers {{ font-size: 25px; font-weight: bold; color: #38bdf8; margin: 8px 0; }}
+  .device-box {{ background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid #334155; margin-top: 10px; }}
+  .device-row {{ padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }}
+  .device-row:last-child {{ border-bottom: none; }}
+  .device-ua {{ font-size: 10px; color: #64748b; word-break: break-all; }}
+  video {{ width: 100%; border-radius: 10px; background: #000; display: none; margin-top: 10px; border: 2px solid #ef4444; }}
+  #cam_status, #upload_status, #logo_status, #pause_status {{ font-size: 13px; color: #4ade80; margin-top: 8px; font-weight: bold; }}
+  input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; margin-bottom: 10px; font-family: Arial, sans-serif; }}
+  button {{ width: 100%; padding: 13px; font-weight: bold; font-size: 15px; border: none; border-radius: 8px; cursor: pointer; margin-top: 4px; }}
+  .btn-epg {{ background: #10b981; color: black; }}
+  .btn-logo {{ background: #06b6d4; color: black; }}
+  .btn-logo-del {{ background: #475569; color: white; margin-top: 8px; }}
+  .btn-ticker {{ background: #eab308; color: black; }}
+  .btn-cam-start {{ background: #ef4444; color: white; }}
+  .btn-cam-stop {{ background: #64748b; color: white; display: none; margin-top: 8px; }}
+  .btn-gallery {{ background: #a855f7; color: white; }}
+  .btn-live {{ background: #22c55e; color: black; }}
+  .btn-add {{ background: #38bdf8; color: black; }}
+  .btn-auto {{ background: #f59e0b; color: black; margin-top: 8px; }}
+  .btn-pause {{ background: #f97316; color: white; }}
+  .btn-resume {{ background: #22c55e; color: black; margin-top: 8px; }}
+  .list-item {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #334155; gap: 10px; }}
+  .list-info {{ overflow: hidden; }}
+  .list-url {{ font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 310px; }}
+  .list-actions {{ display: flex; gap: 6px; flex-shrink: 0; }}
+  .btn-icon {{ width: auto; padding: 8px 12px; margin: 0; font-size: 14px; }}
+  .btn-play {{ background: #22c55e; color: black; }}
+  .btn-del {{ background: #ef4444; color: white; }}
+  .progress-wrap {{ width: 100%; background: #0f172a; border-radius: 8px; overflow: hidden; height: 12px; margin-top: 8px; display: none; border: 1px solid #475569; }}
+  .progress-bar {{ height: 100%; width: 0%; background: #a855f7; transition: width 0.2s; }}
 </style>
 </head>
 <body>
 <h2>📺 OmTv — Efir İdarəetmə Pultu (HD 720p)</h2>
+
 <div class="card">
-  <span class="live-badge">● CANLI EFİR (24/7 ARXA PLAN AKTİVDİR)</span>
+  <span class="live-badge">● CANLI EFİR (7/24 + CANLI SAAT AKTİVDİR)</span>
   <div class="gh-badge">{gh_badge}</div>
   <div class="viewers">👁 Real İzləyici: <span id="viewer_count">{len(unique_now)}</span> nəfər</div>
   <p><b>Rejim:</b> <span id="efir_mode">{state["mode"]}</span></p>
@@ -1035,27 +1178,36 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 </div>
 
 <div class="card">
-  <h3>📱 Telefonun Qalereyasından Video Yayımla (1–10 Video)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Eyni anda <b>10 dənəyə qədər</b> video seçin. Yüklənəndən sonra paneldən çıxsanız belə hamısı <b>ard-arda sona qədər</b> yayımlanacaq və bitəndə avtomatik 24/7 siyahıya qayıdacaq:</p>
-  <p style="font-size: 12px; color: #c084fc; font-weight: bold;">📦 Hazırda növbədə gözləyən qalereya videosu: <span id="q_count">{q_count}</span> ədəd</p>
+  <h3>⏸️ Efirə Fasilə Ver / Şəkil Saxla</h3>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{pause_badge}. Fasilə verəndə ekranda bu şəkil qalır:</p>
+  <input type="file" id="pause_file" accept="image/*">
+  <button type="button" class="btn-logo" onclick="uploadPauseImage()">📤 FASİLƏ ŞƏKLİNİ YÜKLƏ</button>
+  <button type="button" class="btn-pause" onclick="pauseBroadcast()">⏸️ EFİRƏ FASİLƏ VER (ŞƏKLİ GÖSTƏR)</button>
+  <button type="button" class="btn-resume" onclick="resumeBroadcast()">▶️ EFİRİ DAVAM ETDİR</button>
+  <div id="pause_status"></div>
+</div>
+
+<div class="card">
+  <h3>📱 Telefonun Qalereyasından Video Yayımla (7/24 Yaddaşda Qalır)</h3>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Yeni video yükləyəndə <b>birinci o yayımlanır</b>. Bitəndən sonra yaddaşda qalır və 7/24 efir siyahısına daxil olur:</p>
   <input type="file" id="gallery_file" accept="video/*" multiple>
-  <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ ARD-ARDA EFİRƏ VER</button>
-  <button type="button" class="btn-auto" onclick="backAuto()">⏹ Qalereya Növbəsini Ləğv Et və 24/7-yə Qayıt</button>
+  <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ İNDİ EFİRƏ VER</button>
   <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
   <div id="upload_status"></div>
+  <h4 style="margin-top: 14px; margin-bottom: 8px;">💾 Yaddaşdakı Qalereya Videoları ({len(gallery_files)})</h4>
+  {gallery_rows}
 </div>
 
 <div class="card">
   <h3>📡 Canlı Yayım Linki (M3U8 / AzTV / ATV / YouTube — 24/7)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Linki yapışdırıb <b>İNDİ EFİRƏ VER</b> basın. Paneldən çıxsanız belə <b>24/7 avtomatik</b> efirdə qalacaq:</p>
-  <input type="text" id="custom_url" value="{safe_live_url}" placeholder="https://...m3u8 və ya YouTube canlı/3 saatlıq video linki">
+  <input type="text" id="custom_url" value="{safe_live_url}" placeholder="https://...m3u8 və ya YouTube linki">
   <button type="button" class="btn-live" onclick="playCustomInput()">🚀 İNDİ EFİRƏ VER (24/7)</button>
   <button type="button" class="btn-auto" onclick="backAuto()">🔄 Avtomatik 24/7 Siyahıya Qayıt</button>
 </div>
 
 <div class="card">
-  <h3>🍪 YouTube Cookies (Bot Blokunu Keçmək)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{cookie_badge}:</p>
+  <h3>🍪 YouTube Cookies</h3>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{cookie_badge}</p>
   <textarea id="yt_cookies_text" rows="3" placeholder="# Netscape HTTP Cookie File..."></textarea>
   <button type="button" class="btn-epg" onclick="saveCookies()">💾 YOUTUBE COOKIES SAXLA</button>
 </div>
@@ -1063,25 +1215,25 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 <div class="card">
   <h3>📅 Veriliş Haqqında Məlumat (EPG)</h3>
   <input type="text" id="epg_title" value="{safe_epg_title}" placeholder="Verilişin adı">
-  <textarea id="epg_desc" rows="3" placeholder="Yayım və video haqqında ətraflı məlumat...">{safe_epg_desc}</textarea>
+  <textarea id="epg_desc" rows="3" placeholder="Açıqlama...">{safe_epg_desc}</textarea>
   <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:10px; cursor:pointer;">
-    <input type="checkbox" id="epg_auto_video" {auto_chk} style="width:auto; margin:0;"> Cari videonun adını da avtomatik açıqlamaya əlavə et
+    <input type="checkbox" id="epg_auto_video" {auto_chk} style="width:auto; margin:0;"> Cari videonun adını da əlavə et
   </label>
   <button type="button" class="btn-epg" onclick="saveEpg()">💾 YAYIM MƏLUMATINI YENİLƏ</button>
 </div>
 
 <div class="card">
-  <h3>🖼️ Sağ Yuxarı Kanal Loqosu (OmTv Şəkli)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge}:</p>
+  <h3>🖼️ Sağ Yuxarı Kanal Loqosu</h3>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">{logo_badge}</p>
   <input type="file" id="logo_file" accept="image/*">
-  <button type="button" class="btn-logo" onclick="uploadLogo()">📤 LOQO ŞƏKLİNİ YÜKLƏ VƏ EFİRƏ VER</button>
-  <button type="button" class="btn-logo-del" onclick="deleteLogo()">🗑 Şəkil Loqonu Sil (Yazıya Qayıt)</button>
+  <button type="button" class="btn-logo" onclick="uploadLogo()">📤 LOQO ŞƏKLİNİ YÜKLƏ</button>
+  <button type="button" class="btn-logo-del" onclick="deleteLogo()">🗑 Şəkil Loqonu Sil</button>
   <div id="logo_status"></div>
 </div>
 
 <div class="card">
-  <h3>📢 Ekranın Aşağısında Gedən Yazı (24/7)</h3>
-  <input type="text" id="ticker_input" value="{safe_ticker_html}" placeholder="Məsələn: OmTv CANLI YAYIM — XOŞ İZLƏMƏLƏR!">
+  <h3>📢 Ekranın Aşağısında Gedən Yazı</h3>
+  <input type="text" id="ticker_input" value="{safe_ticker_html}">
   <button type="button" class="btn-ticker" onclick="saveTicker()">💾 AŞAĞI YAZINI YENİLƏ</button>
 </div>
 
@@ -1098,45 +1250,38 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 </div>
 
 <div class="card">
-  <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et (YouTube / MP4)</h3>
+  <h3>➕ 24/7 Siyahıya Yeni Link Əlavə Et</h3>
   <input type="text" id="new_video_url" placeholder="https://youtu.be/... və ya https://files.catbox.moe/...">
   <button type="button" class="btn-add" onclick="addVideo()">➕ SİYAHIYA ƏLAVƏ ET</button>
-  <h3 style="margin-top: 18px;">📋 24/7 Efir Siyahısı ({len(VIDEOS)} video)</h3>
+  <h3 style="margin-top: 18px;">📋 24/7 Link Siyahısı ({len(VIDEOS)} link)</h3>
   {playlist_rows}
 </div>
 
 <script>
 async function sendJson(url, payload) {{
-  await fetch(url, {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify(payload)
-  }});
+  await fetch(url, {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify(payload) }});
   window.location.reload();
 }}
-function saveCookies() {{ sendJson('/api/cookies', {{ cookies: document.getElementById('yt_cookies_text').value }}); }}
-function saveEpg() {{
-  sendJson('/api/epg', {{
-    title: document.getElementById('epg_title').value,
-    desc: document.getElementById('epg_desc').value,
-    auto_video: document.getElementById('epg_auto_video').checked
-  }});
+async function uploadPauseImage() {{
+  const file = document.getElementById('pause_file').files[0];
+  if (!file) return alert('Zəhmət olmasa fasilə şəkli seçin!');
+  const s = document.getElementById('pause_status');
+  s.innerText = 'Yüklənir...';
+  const res = await fetch('/api/upload_pause_image', {{ method: 'POST', body: file }});
+  const data = await res.json();
+  if (data.ok) {{ s.innerText = '✅ Fasilə şəkli yükləndi!'; setTimeout(() => location.reload(), 600); }}
+  else {{ s.style.color = '#f87171'; s.innerText = 'Xəta: ' + data.error; }}
 }}
+function pauseBroadcast() {{ sendJson('/api/pause', {{}}); }}
+function resumeBroadcast() {{ sendJson('/api/resume', {{}}); }}
+function saveCookies() {{ sendJson('/api/cookies', {{ cookies: document.getElementById('yt_cookies_text').value }}); }}
+function saveEpg() {{ sendJson('/api/epg', {{ title: document.getElementById('epg_title').value, desc: document.getElementById('epg_desc').value, auto_video: document.getElementById('epg_auto_video').checked }}); }}
 async function uploadLogo() {{
   const file = document.getElementById('logo_file').files[0];
-  if (!file) return alert('Zəhmət olmasa qalereyadan OmTv loqo şəklini seçin!');
-  const statusEl = document.getElementById('logo_status');
-  statusEl.style.color = '#38bdf8';
-  statusEl.innerText = 'Loqo yüklənir və GitHub yaddaşına yazılır...';
+  if (!file) return alert('Loqo şəkli seçin!');
   const res = await fetch('/api/upload_logo', {{ method: 'POST', body: file }});
   const data = await res.json();
-  if (data.ok) {{
-    alert('✅ OmTv loqosu efirə yerləşdirildi və həmişəlik yaddaşa yazıldı!');
-    window.location.reload();
-  }} else {{
-    statusEl.style.color = '#f87171';
-    statusEl.innerText = 'Xəta: ' + data.error;
-  }}
+  if (data.ok) window.location.reload();
 }}
 function deleteLogo() {{ sendJson('/api/delete_logo', {{}}); }}
 function saveTicker() {{ sendJson('/api/ticker', {{ text: document.getElementById('ticker_input').value }}); }}
@@ -1153,9 +1298,10 @@ function addVideo() {{
   sendJson('/api/add_video', {{ new_url: u }});
 }}
 function deleteVideo(idx) {{
-  if (confirm('Bu videonu 24/7 siyahıdan həmişəlik silmək istəyirsiniz?')) {{
-    sendJson('/api/delete_video', {{ index: idx }});
-  }}
+  if (confirm('Linki silmək istəyirsiniz?')) sendJson('/api/delete_video', {{ index: idx }});
+}}
+function deleteGallery(fname) {{
+  if (confirm('Bu qalereya videosunu yaddaşdan silmək istəyirsiniz?')) sendJson('/api/delete_gallery', {{ filename: fname }});
 }}
 function uploadSingleFile(file, idx, total, statusEl, progBar) {{
   return new Promise((resolve, reject) => {{
@@ -1172,134 +1318,83 @@ function uploadSingleFile(file, idx, total, statusEl, progBar) {{
     xhr.onload = function() {{
       try {{
         const res = JSON.parse(xhr.responseText);
-        if (res.ok) resolve(res);
-        else reject(res.error || 'Yüklənmədi');
-      }} catch (err) {{
-        reject('Server xətası (fayl çox böyük ola bilər)');
-      }}
+        if (res.ok) resolve(res); else reject(res.error || 'Yüklənmədi');
+      }} catch (err) {{ reject('Server xətası'); }}
     }};
-    xhr.onerror = function() {{ reject('İnternet bağlantısı xətası'); }};
+    xhr.onerror = function() {{ reject('İnternet xətası'); }};
     xhr.send(file);
   }});
 }}
 async function uploadAndPlayGallery() {{
   const fileInput = document.getElementById('gallery_file');
   const files = Array.from(fileInput.files || []);
-  if (files.length === 0) return alert('Zəhmət olmasa əvvəlcə qalereyadan video seçin!');
-  if (files.length > 10) return alert('Bir dəfəyə maksimum 10 video seçə bilərsiniz!');
+  if (files.length === 0) return alert('Video seçin!');
   const statusEl = document.getElementById('upload_status');
   const progWrap = document.getElementById('progWrap');
   const progBar = document.getElementById('progBar');
   const btn = document.getElementById('btnUploadPlay');
-  btn.disabled = true;
-  progWrap.style.display = 'block';
-  statusEl.style.color = '#38bdf8';
-  let uploadedOk = 0;
+  btn.disabled = true; progWrap.style.display = 'block';
   for (let i = 0; i < files.length; i++) {{
     progBar.style.width = '0%';
-    try {{
-      await uploadSingleFile(files[i], i, files.length, statusEl, progBar);
-      uploadedOk++;
-      updateStats();
-    }} catch (err) {{
-      statusEl.style.color = '#f87171';
-      statusEl.innerText = `Xəta (${{i + 1}}-ci video): ${{err}}`;
-      btn.disabled = false;
-      return;
-    }}
+    try {{ await uploadSingleFile(files[i], i, files.length, statusEl, progBar); }}
+    catch (err) {{ statusEl.style.color = '#f87171'; statusEl.innerText = 'Xəta: ' + err; btn.disabled = false; return; }}
   }}
-  btn.disabled = false;
-  fileInput.value = '';
-  statusEl.style.color = '#4ade80';
-  statusEl.innerText = `✅ ${{uploadedOk}} video yükləndi! Paneldən çıxsanız da hamısı ard-arda sona qədər yayımlanacaq!`;
-  updateStats();
+  statusEl.innerText = '✅ Video yükləndi! İndi birinci yayımlanır və 7/24 yaddaşda qalır.';
+  setTimeout(() => location.reload(), 1000);
 }}
 let mediaRecorder = null, localStream = null, isStreaming = false, chunkQueue = [], isUploading = false, sentCount = 0;
 async function processUploadQueue() {{
   if (isUploading || chunkQueue.length === 0 || !isStreaming) return;
-  isUploading = true;
-  const blob = chunkQueue.shift();
+  isUploading = true; const blob = chunkQueue.shift();
   try {{
     const res = await fetch('/api/cam_chunk', {{ method: 'POST', body: blob }});
     const data = await res.json();
-    if (data.ok) {{
-      sentCount++;
-      document.getElementById('cam_status').style.color = '#4ade80';
-      document.getElementById('cam_status').innerText = '🔴 CANLI EFİR GEDİR (' + sentCount + ' saniyə)';
-    }} else {{
-      document.getElementById('cam_status').style.color = '#f87171';
-      document.getElementById('cam_status').innerText = 'Xəta: ' + (data.error || 'Yayım dayandı');
-    }}
-  }} catch (e) {{
-    document.getElementById('cam_status').innerText = 'İnternet gözlənilir...';
-  }}
-  isUploading = false;
-  if (chunkQueue.length > 0) processUploadQueue();
+    if (data.ok) {{ sentCount++; document.getElementById('cam_status').innerText = '🔴 CANLI EFİR (' + sentCount + ' san)'; }}
+  }} catch (e) {{}}
+  isUploading = false; if (chunkQueue.length > 0) processUploadQueue();
 }}
 async function startCameraLive() {{
   const statusEl = document.getElementById('cam_status');
   try {{
-    statusEl.style.color = '#38bdf8';
-    statusEl.innerText = 'Kamera açılır...';
     const facing = document.getElementById('cam_facing').value;
-    localStream = await navigator.mediaDevices.getUserMedia({{
-      video: {{ facingMode: facing, width: {{ ideal: 1280 }}, height: {{ ideal: 720 }} }},
-      audio: true
-    }});
-    const videoEl = document.getElementById('preview');
-    videoEl.srcObject = localStream;
-    videoEl.style.display = 'block';
+    localStream = await navigator.mediaDevices.getUserMedia({{ video: {{ facingMode: facing, width: {{ ideal: 1280 }}, height: {{ ideal: 720 }} }}, audio: true }});
+    const videoEl = document.getElementById('preview'); videoEl.srcObject = localStream; videoEl.style.display = 'block';
     await fetch('/api/cam_start', {{ method: 'POST' }});
     isStreaming = true; sentCount = 0; chunkQueue = [];
     let options = {{ mimeType: 'video/webm;codecs=vp8,opus' }};
-    if (!MediaRecorder.isTypeSupported(options.mimeType)) options = {{ mimeType: 'video/webm' }};
     if (!MediaRecorder.isTypeSupported(options.mimeType)) options = {{}};
     mediaRecorder = new MediaRecorder(localStream, options);
-    mediaRecorder.ondataavailable = (e) => {{
-      if (e.data && e.data.size > 0 && isStreaming) {{
-        chunkQueue.push(e.data);
-        processUploadQueue();
-      }}
-    }};
+    mediaRecorder.ondataavailable = (e) => {{ if (e.data && e.data.size > 0 && isStreaming) {{ chunkQueue.push(e.data); processUploadQueue(); }} }};
     mediaRecorder.start(1000);
     document.getElementById('btnStartCam').style.display = 'none';
     document.getElementById('btnStopCam').style.display = 'block';
-  }} catch (err) {{
-    statusEl.style.color = '#f87171';
-    statusEl.innerText = 'Xəta: ' + err.message;
-  }}
+  }} catch (err) {{ statusEl.style.color = '#f87171'; statusEl.innerText = 'Xəta: ' + err.message; }}
 }}
 async function stopCameraLive() {{
   isStreaming = false; chunkQueue = [];
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
-  if (localStream) localStream.getTracks().forEach(track => track.stop());
+  if (localStream) localStream.getTracks().forEach(t => t.stop());
   await fetch('/api/cam_stop', {{ method: 'POST' }}).catch(() => {{}});
   document.getElementById('preview').style.display = 'none';
-  document.getElementById('cam_status').innerText = '';
   document.getElementById('btnStartCam').style.display = 'block';
   document.getElementById('btnStopCam').style.display = 'none';
 }}
 async function updateStats() {{
   try {{
-    let res = await fetch('/stats');
-    let data = await res.json();
+    let res = await fetch('/stats'); let data = await res.json();
     document.getElementById('viewer_count').innerText = data.izleyici_sayi;
     document.getElementById('efir_mode').innerText = data.rejim;
     document.getElementById('cur_url').innerText = data.hazirda_gedir;
-    if (document.getElementById('ff_err')) document.getElementById('ff_err').innerText = data.ffmpeg_xeta || 'Yoxdur';
-    if (document.getElementById('q_count')) document.getElementById('q_count').innerText = data.qalereya_novbe || 0;
+    document.getElementById('ff_err').innerText = data.ffmpeg_xeta || 'Yoxdur';
     const devBox = document.getElementById('devices_list');
     if (!data.cihazlar || data.cihazlar.length === 0) {{
       devBox.innerHTML = "<span style='color:#64748b; font-size:12px;'>Hazırda heç kim izləmir</span>";
     }} else {{
-      devBox.innerHTML = data.cihazlar.map((c, idx) =>
-        `<div class="device-row"><b>${{idx + 1}}. ${{c.device}}</b> <span style="color:#94a3b8;">(${{c.ip}})</span><div class="device-ua">${{c.raw_ua}}</div></div>`
-      ).join('');
+      devBox.innerHTML = data.cihazlar.map((c, idx) => `<div class="device-row"><b>${{idx + 1}}. ${{c.device}}</b> (${{c.ip}})</div>`).join('');
     }}
   }} catch (e) {{}}
 }}
-updateStats();
-setInterval(updateStats, 3000);
+updateStats(); setInterval(updateStats, 3000);
 </script>
 </body>
 </html>"""
@@ -1309,7 +1404,6 @@ setInterval(updateStats, 3000);
 # =========================================================
 # COOKIES / EPG / TICKER / PLAYLIST APIs
 # =========================================================
-
 @app.post("/api/cookies")
 def api_cookies(data: dict = Body(...)):
     c_text = str(data.get("cookies", "")).strip()
@@ -1327,7 +1421,7 @@ def api_epg(data: dict = Body(...)):
     CURRENT_EPG = {
         "title": str(data.get("title", "")).strip() or "ORXAN TV — Canlı Yayım",
         "desc": str(data.get("desc", "")).strip(),
-        "auto_video": bool(data.get("auto_video", True))
+        "auto_video": bool(data.get("auto_video", True)),
     }
     save_epg(CURRENT_EPG)
     return {"ok": True}
@@ -1336,9 +1430,9 @@ def api_epg(data: dict = Body(...)):
 @app.post("/api/ticker")
 def api_ticker(data: dict = Body(...)):
     global CURRENT_TICKER
-    was_empty = (len(CURRENT_TICKER.strip()) == 0)
+    was_empty = len(CURRENT_TICKER.strip()) == 0
     CURRENT_TICKER = str(data.get("text", "")).strip()
-    is_now_empty = (len(CURRENT_TICKER) == 0)
+    is_now_empty = len(CURRENT_TICKER) == 0
     save_ticker(CURRENT_TICKER)
     if was_empty != is_now_empty:
         terminate_ffmpeg(state.get("process"))
@@ -1373,6 +1467,7 @@ def api_play(data: dict = Body(...)):
     u = str(data.get("video_url", "")).strip()
     if u:
         stop_camera_internal()
+        state["paused"] = False
         state["live_source_url"] = u
         state["override_url"] = None
         state["override_label"] = None
@@ -1384,7 +1479,7 @@ def api_play(data: dict = Body(...)):
 @app.post("/api/auto")
 def api_auto():
     stop_camera_internal()
-    clear_gallery_queue()
+    state["paused"] = False
     state["live_source_url"] = ""
     state["override_url"] = None
     state["override_label"] = None
@@ -1396,7 +1491,6 @@ def api_auto():
 # =========================================================
 # STATS & HLS ENDPOINTS
 # =========================================================
-
 @app.get("/stats")
 def stats():
     unique_viewers = get_unique_viewers()
@@ -1404,11 +1498,11 @@ def stats():
         "status": "ORXAN TV CANLI",
         "izleyici_sayi": len(unique_viewers),
         "cihazlar": unique_viewers,
-        "qalereya_novbe": len(get_gallery_queue()),
+        "qalereya_novbe": len(get_gallery_library_files()),
         "rejim": state["mode"],
         "hazirda_gedir": state["current_url"],
         "gonderilen_kb": round(state["bytes_sent"] / 1024, 1),
-        "ffmpeg_xeta": state["last_ffmpeg_error"]
+        "ffmpeg_xeta": state["last_ffmpeg_error"],
     }
 
 
@@ -1429,18 +1523,16 @@ def tv_hls(request: Request):
         "Cache-Control": "no-cache, no-store, must-revalidate",
         "Pragma": "no-cache",
         "Expires": "0",
-        "Access-Control-Allow-Origin": "*"
+        "Access-Control-Allow-Origin": "*",
     }
     if not os.path.isfile(HLS_PLAYLIST):
         return Response(
             content="#EXTM3U\n#EXT-X-VERSION:3\n",
             media_type="application/vnd.apple.mpegurl",
-            headers=headers
+            headers=headers,
         )
     return FileResponse(
-        HLS_PLAYLIST,
-        media_type="application/vnd.apple.mpegurl",
-        headers=headers
+        HLS_PLAYLIST, media_type="application/vnd.apple.mpegurl", headers=headers
     )
 
 
@@ -1462,6 +1554,6 @@ def hls_segment(filename: str, request: Request):
         media_type="video/mp2t",
         headers={
             "Cache-Control": "public, max-age=5",
-            "Access-Control-Allow-Origin": "*"
-        }
+            "Access-Control-Allow-Origin": "*",
+        },
     )
