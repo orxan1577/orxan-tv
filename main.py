@@ -518,11 +518,11 @@ def build_ffmpeg_video_args(width=1280, height=720, audio_input_index=0):
     use_ticker = bool(CURRENT_TICKER.strip())
     logo_idx = audio_input_index + 1
 
-    # Canlı saat — textfile ilə 100% stabil işləyir
+    # Canlı saat — arxasında qara kölgə yoxdur, daha aşağıdadır
     clock_filter = (
         f"drawtext=textfile={CLOCK_FILE}:reload=1:"
-        "fontcolor=white:fontsize=30:box=1:boxcolor=black@0.7:boxborderw=8:"
-        "x=18:y=h-104"
+        "fontcolor=white:fontsize=30:"
+        "x=18:y=h-84"
     )
 
     if use_logo:
