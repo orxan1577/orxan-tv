@@ -418,8 +418,9 @@ def has_pause_image() -> bool:
 
 
 def get_video_display_name(v: str) -> str:
+    if "#" in v and v.startswith("http"):
+        return v.split("#", 1)[1]
     base = v.split("/")[-1] if "/" in v else v
-    # Qalereya fayllarının əvvəlindəki timestamp-i gizlədib təmiz adını göstər
     if v.startswith(GALLERY_STORAGE_DIR + "/") and "_" in base:
         parts = base.split("_", 1)
         if parts[0].isdigit():
@@ -427,9 +428,16 @@ def get_video_display_name(v: str) -> str:
     return base
 
 
+def strip_url_fragment(url: str) -> str:
+    if url.startswith("http") and "#" in url:
+        return url.split("#", 1)[0]
+    return url
+
+
 def resolve_stream_urls(url: str):
-    if not is_youtube_url(url):
-        return [url], ""
+    clean_url = strip_url_fragment(url)
+    if not is_youtube_url(clean_url):
+        return [clean_url], ""
 
     cmd = [
         "yt-dlp",
@@ -443,7 +451,7 @@ def resolve_stream_urls(url: str):
         cmd.extend(["--cookies", COOKIES_FILE])
     else:
         cmd.extend(["--extractor-args", "youtube:player_client=android,ios,web"])
-    cmd.append(url)
+    cmd.append(clean_url)
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -457,6 +465,28 @@ def resolve_stream_urls(url: str):
         return [], short_err
     except Exception as e:
         return [], str(e)
+
+
+def upload_to_catbox(file_path: str, filename: str) -> str:
+    """Videonu Catbox.moe-ya yükləyib daimi link qaytarır."""
+    try:
+        res = subprocess.run(
+            [
+                "curl", "-sS",
+                "-F", "reqtype=fileupload",
+                "-F", f"fileToUpload=@{file_path}",
+                "https://catbox.moe/user/api.php"
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300
+        )
+        out = (res.stdout or "").strip()
+        if out.startswith("https://files.catbox.moe/"):
+            return out
+    except Exception:
+        pass
+    return ""
 
 
 def terminate_ffmpeg(proc):
@@ -700,6 +730,15 @@ def play_pause_screen():
 
 def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
     with producer_lock:
+        # Əgər lokal qalereya faylı serverdə yoxdursa, xəta verməsin, siyahıdan təmizləsin
+        if url.startswith(GALLERY_STORAGE_DIR + "/") and not os.path.exists(url):
+            if url in VIDEOS:
+                VIDEOS.remove(url)
+                save_videos(VIDEOS)
+            state["current_url"] = f"⚠️ Köhnə fayl silindi: {get_video_display_name(url)}"
+            time.sleep(1)
+            return
+
         state["current_url"] = display_label if display_label else get_video_display_name(url)
         state["last_ffmpeg_error"] = ""
         state["bytes_sent"] = 0
@@ -918,7 +957,7 @@ def get_epg_xml():
 
 
 # =========================================================
-# LOGO / PAUSE IMAGE / GALLERY (50 VIDEO) / CAMERA APIs
+# LOGO / PAUSE IMAGE / GALLERY (50 VIDEO + CATBOX.MOE) / CAMERA APIs
 # =========================================================
 
 @app.post("/api/upload_logo")
@@ -1008,16 +1047,36 @@ async def api_upload_play(request: Request):
             async for chunk in request.stream():
                 if chunk:
                     f.write(chunk)
-        if os.path.exists(temp_part) and os.path.getsize(temp_part) > 0:
-            os.replace(temp_part, final_path)
-            if final_path not in VIDEOS:
-                VIDEOS.append(final_path)
-                save_videos(VIDEOS)
-            return {"ok": True, "name": safe_name, "total_videos": len(VIDEOS)}
-        else:
+
+        if not (os.path.exists(temp_part) and os.path.getsize(temp_part) > 0):
             if os.path.exists(temp_part):
                 os.remove(temp_part)
             return {"ok": False, "error": "Fayl boşdur"}
+
+        os.replace(temp_part, final_path)
+
+        # Videonu avtomatik Catbox.moe-ya yükləyirik ki, server yenilənəndə silinməsin
+        permanent_url = upload_to_catbox(final_path, safe_name)
+        if permanent_url:
+            try:
+                os.remove(final_path)
+            except Exception:
+                pass
+            saved_entry = f"{permanent_url}#{safe_name}"
+        else:
+            # Catbox cavab verməsə, müvəqqəti lokal saxlayır
+            saved_entry = final_path
+
+        if saved_entry not in VIDEOS:
+            VIDEOS.append(saved_entry)
+            save_videos(VIDEOS)
+
+        return {
+            "ok": True,
+            "name": safe_name,
+            "url": permanent_url or saved_entry,
+            "total_videos": len(VIDEOS)
+        }
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -1208,7 +1267,7 @@ input[type=text], input[type=file], textarea, select {{ width: 100%; padding: 12
 
 <div class="card">
   <h3>📱 Telefonun Qalereyasından Video Yayımla (1–50 Video)</h3>
-  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Eyni anda <b>50 dənəyə qədər</b> video seçin. Yüklənən bütün videolar <b>öz adı ilə yaddaşda qalacaq</b> və 24/7 növbə ilə ard-arda yayımlanacaq:</p>
+  <p style="font-size: 12px; color: #cbd5e1; margin-top: 0;">Eyni anda <b>50 dənəyə qədər</b> video seçin. Yüklənən videolar avtomatik <b>Catbox.moe</b>-ya saxlanılır, <b>heç vaxt silinmir</b> və 24/7 növbə ilə ard-arda yayımlanır:</p>
   <input type="file" id="gallery_file" accept="video/*" multiple>
   <button type="button" id="btnUploadPlay" class="btn-gallery" onclick="uploadAndPlayGallery()">📤 YÜKLƏ VƏ 24/7 SİYAHIYA ƏLAVƏ ET</button>
   <div class="progress-wrap" id="progWrap"><div class="progress-bar" id="progBar"></div></div>
@@ -1406,7 +1465,7 @@ async function uploadAndPlayGallery() {{
   btn.disabled = false;
   fileInput.value = '';
   statusEl.style.color = '#4ade80';
-  statusEl.innerText = `✅ ${{uploadedOk}} video yaddaşa yazıldı və 24/7 siyahıya əlavə edildi!`;
+  statusEl.innerText = `✅ ${{uploadedOk}} video Catbox.moe yaddaşına yazıldı və 24/7 siyahıya əlavə edildi!`;
   setTimeout(() => window.location.reload(), 1200);
 }}
 let mediaRecorder = null, localStream = null, isStreaming = false, chunkQueue = [], isUploading = false, sentCount = 0;
