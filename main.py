@@ -383,17 +383,17 @@ def resolve_stream_urls(url: str):
     if is_local_file(url) or not is_youtube_url(url):
         return [url], ""
 
-    def _run_ytdlp(use_cookies: bool, client_args: str = ""):
+    def _run_ytdlp(use_cookies: bool, client_args: str = "", fmt: str = ""):
         cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
             "--no-check-certificates",
             "--geo-bypass",
-            "-f",
-            "b[height<=720][ext=mp4]/b[height<=720]/bv*[height<=720]+ba/b",
-            "-g",
         ]
+        if fmt:
+            cmd.extend(["-f", fmt])
+        cmd.append("-g")
         if use_cookies and has_yt_cookies():
             cmd.extend(["--cookies", COOKIES_FILE])
         if client_args:
@@ -401,21 +401,24 @@ def resolve_stream_urls(url: str):
         cmd.append(url)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
+    # Əvvəlcə ən yumşaq formatlarla yoxla (nə varsa onu götürsün)
     attempts = []
     if has_yt_cookies():
-        attempts.append((True, ""))
-        attempts.append((True, "tv,mweb"))
-        attempts.append((True, "android,ios"))
+        attempts.append((True, "", "best"))
+        attempts.append((True, "", "bv*+ba/b"))
+        attempts.append((True, "", ""))
+        attempts.append((True, "tv,mweb", ""))
+        attempts.append((True, "android,ios", ""))
     attempts.extend([
-        (False, "android_vr,tv"),
-        (False, "tv_embedded,android"),
-        (False, "android,ios,mweb"),
+        (False, "android_vr,tv", ""),
+        (False, "tv_embedded,android", ""),
+        (False, "android,ios,mweb", ""),
     ])
 
     errors_seen = []
-    for use_ck, c_args in attempts:
+    for use_ck, c_args, fmt in attempts:
         try:
-            res = _run_ytdlp(use_ck, c_args)
+            res = _run_ytdlp(use_ck, c_args, fmt)
             lines = [
                 line.strip()
                 for line in res.stdout.splitlines()
@@ -425,12 +428,11 @@ def resolve_stream_urls(url: str):
                 return lines[:2], ""
             err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
             if err_lines:
-                tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}"
+                tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}:{fmt or 'auto'}"
                 errors_seen.append(f"[{tag}] {err_lines[-1][:140]}")
         except Exception as e:
             errors_seen.append(str(e)[:140])
 
-    # Real yt-dlp xətasını göstər ki, səbəbini dəqiq bilək
     if errors_seen:
         return [], errors_seen[0]
     return [], "Link çıxarılmadı"
