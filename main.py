@@ -383,7 +383,7 @@ def resolve_stream_urls(url: str):
     if is_local_file(url) or not is_youtube_url(url):
         return [url], ""
 
-    def _run_ytdlp(use_cookies: bool, client_args: str = "", fmt: str = ""):
+    def _run_ytdlp(use_cookies: bool, client_args: str = "", fmt: str = "18/22/b[height<=720]/b"):
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -402,17 +402,17 @@ def resolve_stream_urls(url: str):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
     attempts = [
-        (False, "android_vr", ""),
-        (False, "ios", ""),
-        (False, "android", ""),
-        (False, "tv", ""),
-        (False, "mweb", ""),
+        (False, "android_vr", "18/22/b[height<=720]/b"),
+        (False, "ios", "18/22/b[height<=720]/b"),
+        (False, "android", "18/22/b[height<=720]/b"),
+        (False, "tv", "18/22/b[height<=720]/b"),
+        (False, "mweb", "18/22/b[height<=720]/b"),
     ]
     if has_yt_cookies():
         attempts.extend([
-            (True, "web", ""),
-            (True, "mweb", ""),
-            (True, "tv", ""),
+            (True, "web", "18/22/b[height<=720]/b"),
+            (True, "mweb", "18/22/b[height<=720]/b"),
+            (True, "tv", "18/22/b[height<=720]/b"),
         ])
 
     errors_seen = []
@@ -682,72 +682,6 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         state["last_ffmpeg_error"] = ""
         state["bytes_sent"] = 0
 
-        # Əgər YouTube linkidirsə: yt-dlp -> pipe:0 -> FFmpeg (403 Forbidden OLMUR!)
-        if not is_local_file(url) and is_youtube_url(url):
-            clear_hls_files()
-            extra_inputs, filter_args = build_ffmpeg_video_args(
-                1280, 720, audio_input_index=0
-            )
-            yt_cmd = [
-                "yt-dlp",
-                "--no-playlist",
-                "--no-warnings",
-                "--no-check-certificates",
-                "--geo-bypass",
-                "-f", "b[height<=720]/b/best",
-                "--extractor-args", "youtube:player_client=android_vr,ios,android",
-                "-o", "-",
-                url,
-            ]
-            if has_yt_cookies():
-                yt_cmd.insert(1, COOKIES_FILE)
-                yt_cmd.insert(1, "--cookies")
-
-            ff_cmd = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-fflags", "+genpts+discardcorrupt",
-                "-probesize", "10M",
-                "-analyzeduration", "10M",
-                "-re",
-                "-i", "pipe:0",
-            ]
-            ff_cmd.extend(extra_inputs)
-            ff_cmd.extend(filter_args)
-            ff_cmd.extend(build_hls_output_args())
-
-            yt_proc = None
-            ff_proc = None
-            try:
-                yt_proc = subprocess.Popen(
-                    yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-                )
-                ff_proc = subprocess.Popen(
-                    ff_cmd,
-                    stdin=yt_proc.stdout,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                yt_proc.stdout.close()
-                state["process"] = ff_proc
-                threading.Thread(
-                    target=read_ffmpeg_stderr, args=(ff_proc,), daemon=True
-                ).start()
-                threading.Thread(
-                    target=read_ffmpeg_stderr, args=(yt_proc,), daemon=True
-                ).start()
-                ff_proc.wait()
-            except Exception as e:
-                state["last_ffmpeg_error"] = str(e)
-            finally:
-                terminate_ffmpeg(yt_proc)
-                if state.get("process") is ff_proc:
-                    state["process"] = None
-                time.sleep(0.5)
-            return
-
-        # Lokal qalereya videosu və ya birbaşa .m3u8 linki
         stream_urls, err = resolve_stream_urls(url)
         if not stream_urls:
             state["last_ffmpeg_error"] = err
@@ -771,8 +705,10 @@ def play_single_video(url, display_label=None, start_sec=0.0, track_idx=None):
         for s_url in stream_urls:
             s_str = str(s_url)
             if s_str.startswith("http"):
+                # YouTube googlevideo linkinə -user_agent göndərmirik (403 Forbidden olmur!)
+                if "googlevideo.com" not in s_str.lower():
+                    cmd.extend(["-user_agent", UA])
                 cmd.extend([
-                    "-user_agent", UA,
                     "-reconnect", "1",
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
