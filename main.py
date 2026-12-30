@@ -390,6 +390,7 @@ def resolve_stream_urls(url: str):
             "--no-warnings",
             "--no-check-certificates",
             "--geo-bypass",
+            "--ignore-errors",
         ]
         if fmt:
             cmd.extend(["-f", fmt])
@@ -401,18 +402,20 @@ def resolve_stream_urls(url: str):
         cmd.append(url)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
-    # Əvvəlcə ən yumşaq formatlarla yoxla (nə varsa onu götürsün)
+    # Əvvəlcə JS tələb etməyən mobil/TV müştəriləri ilə yoxla
     attempts = []
     if has_yt_cookies():
-        attempts.append((True, "", "best"))
-        attempts.append((True, "", "bv*+ba/b"))
-        attempts.append((True, "", ""))
-        attempts.append((True, "tv,mweb", ""))
-        attempts.append((True, "android,ios", ""))
+        attempts.extend([
+            (True, "tv,mweb", "b/bv*+ba/best"),
+            (True, "android,ios", ""),
+            (True, "tv_embedded", ""),
+            (True, "", "bv*+ba/b"),
+        ])
     attempts.extend([
-        (False, "android_vr,tv", ""),
-        (False, "tv_embedded,android", ""),
-        (False, "android,ios,mweb", ""),
+        (False, "android_vr", ""),
+        (False, "ios", ""),
+        (False, "tv", ""),
+        (False, "android", ""),
     ])
 
     errors_seen = []
@@ -427,14 +430,16 @@ def resolve_stream_urls(url: str):
             if lines:
                 return lines[:2], ""
             err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
-            if err_lines:
-                tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}:{fmt or 'auto'}"
-                errors_seen.append(f"[{tag}] {err_lines[-1][:140]}")
+            tag = f"{'CK' if use_ck else 'NO-CK'}:{c_args or 'default'}"
+            msg = err_lines[-1][:110] if err_lines else "Boş cavab"
+            errors_seen.append(f"[{tag}] {msg}")
         except Exception as e:
-            errors_seen.append(str(e)[:140])
+            errors_seen.append(f"[{c_args or 'default'}] {str(e)[:80]}")
 
+    # Hamısı uğursuz olsa, ilk 2 və sonuncu cəhdin real xətasını göstər
     if errors_seen:
-        return [], errors_seen[0]
+        unique_errs = list(dict.fromkeys(errors_seen))
+        return [], " || ".join(unique_errs[:3])
     return [], "Link çıxarılmadı"
 
 
